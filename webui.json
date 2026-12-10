@@ -93,9 +93,13 @@
               "choices": [
                 "ack"
               ]
+            },
+            "task_id": {
+              "type": "string",
+              "required": false
             }
           },
-          "confirmation": "确认已在QQ收到该推送？将推进状态并继续监听。"
+          "confirmation": "确认清除这条推送重试或失败记录？"
         },
         "retry": {
           "api": "page_pending",
@@ -114,9 +118,13 @@
               "choices": [
                 "retry"
               ]
+            },
+            "task_id": {
+              "type": "string",
+              "required": false
             }
           },
-          "confirmation": "确认QQ未收到该推送？下一轮将允许重试，可能重复发送。"
+          "confirmation": "确认立即重新尝试推送该条消息？"
         },
         "style": {
           "api": "page_style",

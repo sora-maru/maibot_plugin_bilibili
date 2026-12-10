@@ -89,6 +89,7 @@ class BilibiliPlugin(MaiBotPlugin):
         }
         self.ready = True
         self.spawn(self.engine.start())
+        self.spawn(self.engine.retry_loop())
         self.spawn(self.credential_loop())
         logger.info("Bilibili 插件已加载；聊天管理员白名单人数=%s", len(self.config.access.admin_users))
 
@@ -183,12 +184,12 @@ class BilibiliPlugin(MaiBotPlugin):
     async def remove(self, stream_id: str, uid=None):
         async with self.engine.lock:
             removed = await (self.subscription_service.remove(stream_id, uid) if uid is not None else self.subscription_service.remove_all_for_session(stream_id))
-            for field in ("baselines", "pending_deliveries"):
-                state = dict(self.store.data.get(field, {}))
-                for key in list(state):
-                    if key == self.engine.key(stream_id, uid) or (uid is None and key.startswith(stream_id + "/")):
-                        state.pop(key)
-                await self.engine.save_runtime(field, state)
+            baselines = dict(self.store.data.get("baselines", {}))
+            for key in list(baselines):
+                if (uid is not None and key == self.engine.key(stream_id, uid)) or (uid is None and key.startswith(stream_id + "/")):
+                    baselines.pop(key)
+            await self.engine.save_runtime("baselines", baselines)
+            await self.engine.remove_pending_for(stream_id, uid)
             return removed
 
     @Command("bilibili_commands", description="B站订阅、登录和管理", pattern=COMMAND_PATTERN, timeout_ms=120000)
@@ -202,7 +203,7 @@ class BilibiliPlugin(MaiBotPlugin):
             args = shlex.split(raw.replace("「", '"').replace("」", '"'))
             reply = None
             if action == "bili_help":
-                reply = "B站插件命令：\n/bili_sid 查看当前聊天流\n/bili_sub UID [过滤器/提醒选项]\n/bili_sub_list\n/bili_sub_del UID\n/bili_sub_test UID\n/bili_login（管理员私聊）\n/bili_logout（管理员）\n/bili_card_style [样式]\n/bili_global_list /bili_global_sub 聊天流 UID [选项] /bili_global_del 聊天流\n/bili_pending [UID ack|retry]：处理未确认推送\n过滤器：forward lottery video article draw live live_end forward_lottery 或正则\n提醒：at_sub unat_sub at_all live_atall"
+                reply = "B站插件命令：\n/bili_sid 查看当前聊天流\n/bili_sub UID [过滤器/提醒选项]\n/bili_sub_list\n/bili_sub_del UID\n/bili_sub_test UID\n/bili_login（管理员私聊）\n/bili_logout（管理员）\n/bili_card_style [样式]\n/bili_global_list /bili_global_sub 聊天流 UID [选项] /bili_global_del 聊天流\n/bili_pending [UID ack|retry]：查看或处理推送重试/失败记录\n过滤器：forward lottery video article draw live live_end forward_lottery 或正则\n提醒：at_sub unat_sub at_all live_atall"
             elif action == "bili_sid":
                 reply = f"当前聊天流：{stream_id}"
             elif action == "bili_login":
@@ -289,12 +290,23 @@ class BilibiliPlugin(MaiBotPlugin):
             elif action == "bili_pending":
                 await self.require_manage(user_id, group_id, is_local_operator)
                 if len(args) == 2:
-                    async with self.engine.lock:
-                        await self.engine.resolve_pending(stream_id, parse_bilibili_uid(args[0]), args[1])
-                    reply = "待确认记录已处理。retry 将允许下一轮重新推送。"
+                    res = await self.engine.resolve_pending(stream_id, parse_bilibili_uid(args[0]), args[1])
+                    if res["action"] == "retry":
+                        self.spawn(self.engine.process_due_retries(task_id=res["task_id"]))
+                        reply = "已提交立即重试，不阻塞其他推送。"
+                    else:
+                        reply = "该条推送记录已清除。"
                 elif not args:
                     rows = [r for r in self.engine.pending().values() if r["stream_id"] == stream_id]
-                    reply = "\n".join(f"UID {r['uid']}｜{r['category']}｜动态ID {r.get('dyn_id', '-')}" for r in rows) or "没有待确认投递"
+                    lines = []
+                    for r in rows:
+                        status_text = (
+                            f"等待自动重试({r.get('retry_count', 0)}/{r.get('max_retries', self.config.push.retry_max_attempts)})"
+                            if r.get("status") == "retrying"
+                            else ("重试失败" if r.get("status") == "failed" else "旧版记录")
+                        )
+                        lines.append(f"UID {r['uid']}｜{r['category']}｜{status_text}｜动态ID {r.get('dyn_id', '-')}")
+                    reply = "\n".join(lines) or "当前没有待重试或失败的推送记录"
                 else:
                     raise ValueError("用法：/bili_pending 或 /bili_pending UID ack|retry")
             if reply:
@@ -410,6 +422,8 @@ class BilibiliPlugin(MaiBotPlugin):
         self.require_ready()
         streams = await self.transport.streams()
         names = {str(s.get("stream_id") or s.get("session_id")): s.get("group_name") or s.get("user_cardname") or s.get("user_nickname") or "未命名聊天" for s in streams}
+        pending_values = list(self.engine.pending().values())
+        pending_pairs = {(str(item.get("stream_id") or ""), int(item.get("uid", -1))) for item in pending_values}
         records = []
         for stream_id, subs in self.store.get_all_subscriptions().items():
             for sub in subs:
@@ -417,9 +431,13 @@ class BilibiliPlugin(MaiBotPlugin):
                 options += [name for name, enabled in (("at_all", sub.at_all), ("live_atall", sub.live_atall)) if enabled]
                 records.append({"stream_id": stream_id, "session_name": names.get(stream_id, "离线聊天"), "uid": str(sub.uid),
                                 "options": " ".join(options), "at_users": sub.at_sub_users,
-                                "pending": self.engine.key(stream_id, sub.uid) in self.engine.pending()})
+                                "pending": (stream_id, sub.uid) in pending_pairs})
+        public_pending = [
+            {k: v for k, v in item.items() if k != "payload"}
+            for item in sorted(pending_values, key=lambda r: (r.get("status") != "retrying", -(r.get("last_attempt_at") or r.get("time") or 0)))
+        ]
         return {"subscriptions": records, "streams": [{"stream_id": str(s.get("stream_id") or s.get("session_id")), "name": names[str(s.get("stream_id") or s.get("session_id"))]} for s in streams],
-                "pending": list(self.engine.pending().values()), "logged_in": self.client.credential is not None,
+                "pending": public_pending, "logged_in": self.client.credential is not None,
                 "style": self.renderer.style, "running": self.ready, "logo_customized": Path(self.logo.custom_path).is_file()}
 
     @API("page_save", version="1")
@@ -449,11 +467,13 @@ class BilibiliPlugin(MaiBotPlugin):
         return {"deleted": await self.remove(stream_id)}
 
     @API("page_pending", version="1")
-    async def page_pending(self, stream_id: str, uid: str, resolution: str):
+    async def page_pending(self, stream_id: str, uid: str, resolution: str, task_id: str = ""):
         self.require_ready()
-        async with self.engine.lock:
-            await self.engine.resolve_pending(stream_id, parse_bilibili_uid(uid), resolution)
-        return {"message": "待确认投递已处理"}
+        res = await self.engine.resolve_pending(stream_id, parse_bilibili_uid(uid), resolution, task_id=task_id or None)
+        if res["action"] == "retry":
+            self.spawn(self.engine.process_due_retries(task_id=res["task_id"]))
+            return {"message": "已提交立即重试，不阻塞其他推送"}
+        return {"message": "已清除该条推送记录"}
 
     @API("page_style", version="1")
     async def page_style(self, style: str):

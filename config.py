@@ -41,6 +41,9 @@ class PushSettings(PluginConfigBase):
     plain_push_template: str = Field(default="", description="留空使用默认格式。可用变量：{name} 作者、{uid} 用户编号、{action} 动作、{title} 标题、{text} 正文、{url} 链接", json_schema_extra={"label": "文字推送模板", "x-widget": "textarea", "rows": 5, "hint": "仅文字模式或卡片渲染失败时使用。留空即可，无预设名称需要填写；可直接输入含变量的多行文本。", "placeholder": "📣 {name} {action}\n{title}\n{text}\n{url}"})
     plain_push_forward_template: str = Field(default="", description="留空使用默认格式。可用变量：{name} 原作者、{uid} 用户编号、{title} 标题、{text} 原文、{url} 链接", json_schema_extra={"label": "转发原文模板", "x-widget": "textarea", "rows": 4, "hint": "用于文字模式下被转发的B站原动态，和QQ合并转发开关无关。留空使用默认格式。", "placeholder": "原作者：{name}\n{title}\n{text}\n{url}"})
     reconnect_silent: bool = Field(default=False, description="距上次成功推送超过6小时，启动时静默一轮并跳过积压动态", json_schema_extra={"label": "重连时静默处理积压"})
+    retry_interval_secs: int = Field(default=60, ge=5, le=3600, description="推送失败后自动重试的等待时间，单位为秒，默认 60 秒（1 分钟）", json_schema_extra={"label": "失败重试间隔（秒）"})
+    retry_max_attempts: int = Field(default=3, ge=0, le=10, description="推送失败后的最大自动重试次数，默认 3 次；设为 0 表示不自动重试", json_schema_extra={"label": "最大重试次数"})
+    notify_admin_on_retry_fail: bool = Field(default=True, description="推送重试达到上限仍失败时，私聊通知「权限管理」中配置的插件管理员", json_schema_extra={"label": "重试失败私聊通知管理员"})
 
 
 class ParseSettings(PluginConfigBase):
@@ -57,7 +60,7 @@ class AISettings(PluginConfigBase):
     __ui_order__ = 5
 
     enable_summary: bool = Field(default=False, description="动态推送后额外调用模型生成摘要", json_schema_extra={"label": "启用动态智能摘要"})
-    model: str = Field(default="", description="MaiBot 1.3.16 留空使用 utils 辅助任务；填写 replyer 使用回复任务，或填写已在 MaiBot 模型配置中定义的模型名称", json_schema_extra={"label": "摘要使用的模型", "hint": "复用 MaiBot 已配置的模型，无需另填接口或密钥。留空＝utils；replyer＝回复任务；指定单个模型请填写模型配置中的 name，而非服务商的模型标识符。", "placeholder": "留空使用辅助任务，或填写 replyer"})
+    model: str = Field(default="", description="留空使用 utils 辅助任务；填写 replyer 使用回复任务，或填写已在 MaiBot 模型配置中定义的模型名称", json_schema_extra={"label": "摘要使用的模型", "hint": "复用 MaiBot 已配置的模型，无需另填接口或密钥。留空＝utils；replyer＝回复任务；指定单个模型请填写模型配置中的 name，而非服务商的模型标识符。", "placeholder": "留空使用辅助任务，或填写 replyer"})
     include_images: bool = Field(default=False, description="将动态原图一并提供给摘要模型，需要所选模型支持视觉", json_schema_extra={"label": "摘要包含图片内容"})
     summary_prompt: str = Field(default="", description="留空使用默认提示词，可使用 {content} 插入动态内容", json_schema_extra={"label": "摘要提示词", "x-widget": "textarea", "rows": 7, "hint": "留空即可。自定义时请保留 {content}，插件会将它替换为动态正文。摘要只处理动态提供的内容，不会自动读取视频正文。", "placeholder": "请简洁总结以下B站动态，先用一句话概括，再列2至4条要点。不要编造未提供的信息。\n{content}"})
 

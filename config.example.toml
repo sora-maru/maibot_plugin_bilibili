@@ -24,6 +24,9 @@ forward = false
 plain_push_template = ""
 plain_push_forward_template = ""
 reconnect_silent = false
+retry_interval_secs = 60
+retry_max_attempts = 3
+notify_admin_on_retry_fail = true
 
 [parse]
 enable_parse_BV = true

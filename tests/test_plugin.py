@@ -40,6 +40,9 @@ class Host:
         if cap == "chat.get_all_streams":
             return {"success": True, "streams": self.streams}
         if cap == "chat.open_session":
+            if args.get("chat_type") == "private" and args.get("user_id"):
+                opened = {"stream_id": f"opened-private-{args['user_id']}", "platform": "qq", "group_id": "", "user_id": str(args["user_id"]), "account_id": "999", "scope": ""}
+                return {"success": True, **opened, "stream": opened}
             return {"success": True, **self.streams[0], "stream": self.streams[0]}
         if cap.startswith("send."):
             self.sent.append((cap, copy.deepcopy(args)))
@@ -121,34 +124,153 @@ async def test_new_dynamic_sent_once_persisted_after_restart(plugin):
     assert not p.engine.pending()
 
 
-async def test_uncertain_send_is_persistent_and_blocks_retry(plugin):
+async def test_failed_send_queues_retry_without_blocking_next_updates(plugin):
     p, host = plugin
     await subscribe(p)
-    host.confirmed = False
-    dyn = {"items": [dynamic(), dynamic("100")]}
+    outcomes = iter([False, True, True])
+
+    async def scripted_rpc(method, plugin_id="", payload=None, **kwargs):
+        if method == "cap.call" and payload["capability"].startswith("send."):
+            host.confirmed = next(outcomes)
+        return await orig_rpc(method, plugin_id=plugin_id, payload=payload, **kwargs)
+
+    orig_rpc = host.rpc
+    p._ctx._rpc_call = scripted_rpc
+    dyn = {"items": [dynamic("102", "第二条"), dynamic("101", "第一条"), dynamic("100")]}
     await p.engine.check("group-stream", 42, dyn, None)
-    assert p.store.get_subscription("group-stream", 42).last == "100"
-    assert p.engine.pending()
-    assert DataManager(Path(p.store.path).parent).data["pending_deliveries"]
-    await p.engine.check("group-stream", 42, dyn, None)
-    assert len(host.sent) == 1
-    host.confirmed = True
-    await p.engine.resolve_pending("group-stream", 42, "retry")
-    await p.engine.check("group-stream", 42, dyn, None)
+    # 101 failed once and entered retry queue, 102 still sent immediately without being blocked.
     assert len(host.sent) == 2
-    assert p.store.get_subscription("group-stream", 42).last == "101"
+    assert "101" in host.sent[0][1]["segments"][0]["content"]
+    assert "102" in host.sent[1][1]["segments"][0]["content"]
+    assert p.store.get_subscription("group-stream", 42).last == "102"
+    pending = p.engine.pending()
+    assert len(pending) == 1
+    task = next(iter(pending.values()))
+    assert task["dyn_id"] == "101" and task["status"] == "retrying" and task["retry_count"] == 0
+    assert task["payload"]["banner"] == "" and task["payload"]["qrcode"] == ""
+    assert DataManager(Path(p.store.path).parent).data["pending_deliveries"]
+    # Subsequent poll with 103 is also never blocked by 101 waiting in retry queue.
+    await p.engine.check("group-stream", 42, {"items": [dynamic("103", "第三条"), dynamic("102"), dynamic("101"), dynamic("100")]}, None)
+    assert len(host.sent) == 3
+    assert "103" in host.sent[2][1]["segments"][0]["content"]
+    assert p.store.get_subscription("group-stream", 42).last == "103"
 
 
-async def test_ack_uncertain_send_advances_without_resend(plugin):
+async def test_auto_retry_respects_interval_and_succeeds(plugin):
     p, host = plugin
     await subscribe(p)
     host.confirmed = False
-    dyn = {"items": [dynamic(), dynamic("100")]}
-    await p.engine.check("group-stream", 42, dyn, None)
-    await p.engine.resolve_pending("group-stream", 42, "ack")
-    await p.engine.check("group-stream", 42, dyn, None)
+    await p.engine.check("group-stream", 42, {"items": [dynamic("101"), dynamic("100")]}, None)
+    task = next(iter(p.engine.pending().values()))
+    next_at = task["next_retry_at"]
+    # Not due yet (before 60s default interval).
+    assert await p.engine.process_due_retries(now=next_at - 1) == 0
     assert len(host.sent) == 1
-    assert p.store.get_subscription("group-stream", 42).last == "101"
+    # Due at interval: retry succeeds and clears queue.
+    host.confirmed = True
+    assert await p.engine.process_due_retries(now=next_at) == 1
+    assert len(host.sent) == 2
+    assert "101" in host.sent[1][1]["segments"][0]["content"]
+    assert not p.engine.pending()
+
+
+async def test_retry_exhausted_notifies_admin_privately_and_configurable(plugin):
+    p, host = plugin
+    await subscribe(p)
+    p.config.push.retry_interval_secs = 60
+    p.config.push.retry_max_attempts = 3
+    p.config.push.notify_admin_on_retry_fail = True
+    # Fail all group sends, succeed private admin notification.
+    orig_rpc = host.rpc
+
+    async def rpc(method, plugin_id="", payload=None, **kwargs):
+        if method == "cap.call" and payload["capability"].startswith("send."):
+            host.confirmed = payload["args"].get("stream_id") == "private-stream"
+        return await orig_rpc(method, plugin_id=plugin_id, payload=payload, **kwargs)
+
+    p._ctx._rpc_call = rpc
+    await p.engine.check("group-stream", 42, {"items": [dynamic("101", "测试失败动态"), dynamic("100")]}, None)
+    assert len(host.sent) == 1
+    for attempt in range(1, 4):
+        task = next(iter(p.engine.pending().values()))
+        assert task["status"] == "retrying"
+        assert task["retry_count"] == attempt - 1
+        assert await p.engine.process_due_retries(now=task["next_retry_at"]) == 1
+    # 1 initial + 3 retries + 1 private admin alert = 5 sends.
+    group_sends = [item for item in host.sent if item[1].get("stream_id") == "group-stream"]
+    admin_sends = [item for item in host.sent if item[1].get("stream_id") == "private-stream"]
+    assert len(group_sends) == 4
+    assert len(admin_sends) == 1
+    alert_text = admin_sends[0][1]["text"]
+    assert "推送失败提醒" in alert_text and "42" in alert_text and "101" in alert_text and "3 次" in alert_text
+    task = next(iter(p.engine.pending().values()))
+    assert task["status"] == "failed" and task["retry_count"] == 3 and task["notified_admin"] is True
+    # No further automatic retries once exhausted.
+    assert await p.engine.process_due_retries(now=9999999999) == 0
+
+
+async def test_retry_notify_can_be_disabled_and_open_session_fallback(plugin):
+    p, host = plugin
+    await subscribe(p)
+    p.config.push.retry_interval_secs = 15
+    p.config.push.retry_max_attempts = 1
+    p.config.push.notify_admin_on_retry_fail = False
+    host.confirmed = False
+    await p.engine.check("group-stream", 42, {"items": [dynamic("101"), dynamic("100")]}, None)
+    task = next(iter(p.engine.pending().values()))
+    await p.engine.process_due_retries(now=task["next_retry_at"])
+    # Admin alert disabled -> only 2 group attempts, no private alert.
+    assert len(host.sent) == 2
+    assert next(iter(p.engine.pending().values()))["status"] == "failed"
+    # Now enable admin alert with an admin not in streams() to verify chat.open_session fallback.
+    p.config.access.admin_users = ["88888"]
+    p.config.push.notify_admin_on_retry_fail = True
+    p.config.push.retry_max_attempts = 0
+    orig_rpc = host.rpc
+
+    async def rpc(method, plugin_id="", payload=None, **kwargs):
+        if method == "cap.call" and payload["capability"].startswith("send."):
+            host.confirmed = payload["args"].get("stream_id") == "opened-private-88888"
+        return await orig_rpc(method, plugin_id=plugin_id, payload=payload, **kwargs)
+
+    p._ctx._rpc_call = rpc
+    await p.engine.check("group-stream", 42, {"items": [dynamic("102"), dynamic("101"), dynamic("100")]}, None)
+    opened_alerts = [item for item in host.sent if item[1].get("stream_id") == "opened-private-88888"]
+    assert len(opened_alerts) == 1
+    assert "102" in opened_alerts[0][1]["text"]
+
+
+async def test_manual_ack_and_retry_and_legacy_record_non_blocking(plugin):
+    p, host = plugin
+    await subscribe(p)
+    # Seed a legacy pending record without payload; it must not block new pushes.
+    await p.engine.mark_pending("group-stream", 42, category="dynamic", dyn_id="99")
+    await p.engine.check("group-stream", 42, {"items": [dynamic("101"), dynamic("100")]}, None)
+    assert len(host.sent) == 1
+    await p.engine.resolve_pending("group-stream", 42, "ack")
+    assert not p.engine.pending()
+    # Trigger a failed delivery, then manually trigger retry via page_pending.
+    host.confirmed = False
+    await p.engine.check("group-stream", 42, {"items": [dynamic("102"), dynamic("101"), dynamic("100")]}, None)
+    state = await p.page_state()
+    assert len(state["pending"]) == 1 and "payload" not in state["pending"][0]
+    task_id = state["pending"][0]["id"]
+    host.confirmed = True
+    await p.page_pending("group-stream", "42", "retry", task_id=task_id)
+    await asyncio.gather(*list(p.tasks), return_exceptions=True)
+    assert not p.engine.pending()
+    assert "102" in host.sent[-1][1]["segments"][0]["content"]
+
+
+def test_retry_config_defaults_and_chinese_labels():
+    p = create_plugin()
+    p.set_plugin_config({})
+    assert p.config.push.retry_interval_secs == 60
+    assert p.config.push.retry_max_attempts == 3
+    assert p.config.push.notify_admin_on_retry_fail is True
+    schema = json.dumps(p.build_config_schema(), ensure_ascii=False)
+    for label in ("失败重试间隔（秒）", "最大重试次数", "重试失败私聊通知管理员"):
+        assert label in schema
 
 
 async def test_failed_initial_query_establishes_later_baseline(plugin):
@@ -257,14 +379,19 @@ async def test_live_end_filter_still_updates_state(plugin):
     assert not sub.is_live and not host.sent
 
 
-async def test_uncertain_live_does_not_flip_state_until_ack(plugin):
+async def test_failed_live_queues_retry_without_blocking_later_updates(plugin):
     p, host = plugin
     sub = await subscribe(p)
     host.confirmed = False
-    await p.engine.check("group-stream", 42, None, {"live_status": 1, "room_id": 99, "live_time": 1000})
-    assert not sub.is_live
-    await p.engine.resolve_pending("group-stream", 42, "ack")
+    await p.engine.check("group-stream", 42, None, {"live_status": 1, "room_id": 99, "live_time": 1000, "uname": "测试UP", "title": "开播"})
+    # Live state advances immediately so subsequent dynamic/live checks are not blocked.
     assert sub.is_live and sub.last_live_start_ts == 1000
+    task = next(iter(p.engine.pending().values()))
+    assert task["category"] == "live" and task["status"] == "retrying"
+    host.confirmed = True
+    await p.engine.process_due_retries(now=task["next_retry_at"])
+    assert not p.engine.pending()
+    assert len(host.sent) == 2
 
 
 async def test_reconnect_silent_consumes_without_sending(plugin):

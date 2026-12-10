@@ -5,6 +5,7 @@ import base64
 import copy
 import html
 import time
+import uuid
 from pathlib import Path
 
 from ..core.constant import BANNER_PATH
@@ -18,6 +19,7 @@ ACTIONS = {
     "DYNAMIC_TYPE_DRAW": "发布了新图文", "DYNAMIC_TYPE_WORD": "发布了新动态",
     "DYNAMIC_TYPE_FORWARD": "转发了新动态",
 }
+MAX_FAILED_RECORDS = 50
 
 
 class SubscriptionEngine:
@@ -30,6 +32,7 @@ class SubscriptionEngine:
         self.lock = asyncio.Lock()
         self.silent_until = 0.0
         self.summary_cache = {}
+        self._in_flight_retries: set[str] = set()
 
     @property
     def config(self):
@@ -41,34 +44,205 @@ class SubscriptionEngine:
             await self.store.save()
 
     def pending(self) -> dict:
-        return copy.deepcopy(self.store.data.get("pending_deliveries", {}))
+        raw = self.store.data.get("pending_deliveries", {})
+        if not isinstance(raw, dict):
+            return {}
+        result = {}
+        for key, record in raw.items():
+            if not isinstance(record, dict):
+                continue
+            item = copy.deepcopy(record)
+            item.setdefault("id", key)
+            item.setdefault("status", "legacy" if "payload" not in item else "retrying")
+            item.setdefault("retry_count", 0)
+            item.setdefault("max_retries", int(self.config.push.retry_max_attempts))
+            item.setdefault("next_retry_at", 0)
+            item.setdefault("last_error", "")
+            result[key] = item
+        return result
 
     @staticmethod
     def key(stream_id: str, uid: int) -> str:
         return f"{stream_id}/{uid}"
 
-    async def mark_pending(self, stream_id: str, uid: int, **details):
-        pending = self.pending()
-        pending[self.key(stream_id, uid)] = {"stream_id": stream_id, "uid": uid, "time": int(time.time()), **details}
-        await self.save_runtime("pending_deliveries", pending)
+    @staticmethod
+    def _compact_payload(payload: RenderPayload, category: str) -> dict:
+        data = payload.to_dict()
+        # Strip deterministic/large base64 assets before persisting; restored before retry.
+        data["banner"] = ""
+        data["qrcode"] = ""
+        if category == "live" and str(data.get("avatar") or "").startswith("data:"):
+            data["avatar"] = ""
+        return data
 
-    async def resolve_pending(self, stream_id: str, uid: int, action: str):
+    def _restore_payload(self, data: dict, category: str) -> RenderPayload:
+        payload = RenderPayload.from_dict(data)
+        if not payload.banner:
+            payload.banner = image_to_base64(BANNER_PATH)
+        if payload.url and not payload.qrcode:
+            payload.qrcode = create_qrcode(payload.url)
+        if category == "live" and not payload.avatar:
+            payload.avatar = image_to_base64(self.plugin.logo.get_active_path())
+        return payload
+
+    @staticmethod
+    def _format_error(exc: Exception) -> str:
+        detail = str(exc).strip()
+        return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+
+    @staticmethod
+    def _prune_failed(pending: dict) -> dict:
+        failed_keys = [
+            key for key, record in pending.items()
+            if isinstance(record, dict) and record.get("status") == "failed"
+        ]
+        if len(failed_keys) > MAX_FAILED_RECORDS:
+            failed_keys.sort(key=lambda k: (pending[k].get("last_attempt_at", 0), pending[k].get("time", 0)))
+            for key in failed_keys[:-MAX_FAILED_RECORDS]:
+                pending.pop(key, None)
+        return pending
+
+    async def mark_pending(self, stream_id: str, uid: int, **details):
+        now = int(time.time())
+        task_id = str(details.pop("id", "") or self.key(stream_id, uid))
+        async with self.store._write_lock:
+            pending = copy.deepcopy(self.store.data.get("pending_deliveries", {}))
+            if not isinstance(pending, dict):
+                pending = {}
+            pending[task_id] = {
+                "id": task_id,
+                "stream_id": stream_id,
+                "uid": int(uid),
+                "time": now,
+                "last_attempt_at": now,
+                **details,
+            }
+            self.store.data["pending_deliveries"] = self._prune_failed(pending)
+            await self.store.save()
+        return task_id
+
+    async def _enqueue_retry(
+        self,
+        stream_id: str,
+        uid: int,
+        payload: RenderPayload,
+        category: str,
+        offline: bool,
+        error_text: str,
+        **state,
+    ) -> dict:
+        now = time.time()
+        now_int = int(now)
+        max_retries = int(self.config.push.retry_max_attempts)
+        interval = int(self.config.push.retry_interval_secs)
+        token = str(state.get("dyn_id") or state.get("live_start") or now_int)
+        task_id = f"{stream_id}/{int(uid)}/{category}/{token}/{uuid.uuid4().hex[:8]}"
+        exhausted = max_retries <= 0
+        record = {
+            "id": task_id,
+            "stream_id": stream_id,
+            "uid": int(uid),
+            "category": category,
+            "offline": bool(offline),
+            "status": "failed" if exhausted else "retrying",
+            "retry_count": 0,
+            "max_retries": max_retries,
+            "time": now_int,
+            "last_attempt_at": now_int,
+            "next_retry_at": 0 if exhausted else now + interval,
+            "last_error": error_text,
+            "notified_admin": False,
+            "up_name": str(payload.name or ""),
+            "title": str(payload.title or ""),
+            "url": str(payload.url or ""),
+            "payload": self._compact_payload(payload, category),
+            **state,
+        }
+        async with self.store._write_lock:
+            pending = copy.deepcopy(self.store.data.get("pending_deliveries", {}))
+            if not isinstance(pending, dict):
+                pending = {}
+            pending[task_id] = record
+            self.store.data["pending_deliveries"] = self._prune_failed(pending)
+            await self.store.save()
+        return record
+
+    async def remove_pending_for(self, stream_id: str, uid: int | None = None):
+        async with self.store._write_lock:
+            raw = self.store.data.get("pending_deliveries", {})
+            if not isinstance(raw, dict):
+                return
+            pending = copy.deepcopy(raw)
+            changed = False
+            for key, record in list(pending.items()):
+                rec_stream = record.get("stream_id") if isinstance(record, dict) else ""
+                rec_uid = record.get("uid") if isinstance(record, dict) else None
+                match_stream = rec_stream == stream_id or key.startswith(stream_id + "/")
+                if not match_stream:
+                    continue
+                if uid is None or rec_uid == int(uid) or key == self.key(stream_id, int(uid)):
+                    pending.pop(key, None)
+                    changed = True
+            if changed:
+                self.store.data["pending_deliveries"] = pending
+                await self.store.save()
+
+    async def resolve_pending(self, stream_id: str, uid: int, action: str, task_id: str | None = None):
         if action not in {"ack", "retry"}:
-            raise ValueError("处理方式只能是 ack（已收到）或 retry（确认未收到，允许下轮重试）")
-        key = self.key(stream_id, uid)
-        pending = self.pending()
-        record = pending.get(key)
-        if not record:
-            raise ValueError("没有该订阅的待确认投递")
-        if action == "ack":
-            await self.commit_delivery(record)
-        pending.pop(key)
-        await self.save_runtime("pending_deliveries", pending)
+            raise ValueError("处理方式只能是 ack（忽略/清除）或 retry（立即重试）")
+        uid_int = int(uid)
+        async with self.store._write_lock:
+            raw = self.store.data.get("pending_deliveries", {})
+            pending = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+            target_key = None
+            if task_id and task_id in pending:
+                rec = pending[task_id]
+                if isinstance(rec, dict) and rec.get("stream_id") == stream_id and int(rec.get("uid", -1)) == uid_int:
+                    target_key = task_id
+            if not target_key:
+                legacy_key = self.key(stream_id, uid_int)
+                if legacy_key in pending:
+                    target_key = legacy_key
+                else:
+                    matches = [
+                        k for k, rec in pending.items()
+                        if isinstance(rec, dict) and rec.get("stream_id") == stream_id and int(rec.get("uid", -1)) == uid_int
+                    ]
+                    if matches:
+                        matches.sort(key=lambda k: pending[k].get("time", 0))
+                        target_key = matches[0]
+            if not target_key:
+                raise ValueError("没有找到对应的重试或失败记录")
+            record = pending[target_key]
+            if action == "ack":
+                is_legacy = "payload" not in record
+                pending.pop(target_key, None)
+                self.store.data["pending_deliveries"] = pending
+                await self.store.save()
+                if is_legacy:
+                    await self.commit_delivery(record)
+                return {"action": "ack", "task_id": target_key}
+            # action == "retry"
+            if "payload" not in record:
+                pending.pop(target_key, None)
+                self.store.data["pending_deliveries"] = pending
+                await self.store.save()
+                return {"action": "retry_legacy", "task_id": target_key}
+            record["status"] = "retrying"
+            record["retry_count"] = 0
+            record["max_retries"] = max(1, int(self.config.push.retry_max_attempts))
+            record["next_retry_at"] = 0
+            record["notified_admin"] = False
+            pending[target_key] = record
+            self.store.data["pending_deliveries"] = pending
+            await self.store.save()
+            return {"action": "retry", "task_id": target_key}
 
     async def commit_delivery(self, delivery: dict):
         stream_id, uid = delivery["stream_id"], int(delivery["uid"])
         if delivery["category"] == "dynamic":
-            await self.store.update_last_dynamic_id(stream_id, uid, delivery["dyn_id"])
+            if delivery.get("dyn_id"):
+                await self.store.update_last_dynamic_id(stream_id, uid, str(delivery["dyn_id"]))
         else:
             sub = self.store.get_subscription(stream_id, uid)
             if sub:
@@ -139,9 +313,185 @@ class SubscriptionEngine:
                 logger.exception("B站轮询异常")
                 await asyncio.sleep(5)
 
+    async def retry_loop(self):
+        """Background loop that retries failed deliveries without blocking normal polling."""
+        while True:
+            try:
+                await self.process_due_retries()
+                await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("B站推送重试任务异常")
+                await asyncio.sleep(5)
+
+    async def process_due_retries(self, now: float | None = None, task_id: str | None = None) -> int:
+        current_ts = time.time() if now is None else float(now)
+        pending = self.pending()
+        due_items = []
+        for key, record in pending.items():
+            if task_id is not None and key != task_id:
+                continue
+            if record.get("status") != "retrying" or "payload" not in record:
+                continue
+            if key in self._in_flight_retries:
+                continue
+            if float(record.get("next_retry_at") or 0) <= current_ts:
+                due_items.append((key, record))
+        due_items.sort(key=lambda item: (float(item[1].get("next_retry_at") or 0), item[1].get("time", 0)))
+        processed = 0
+        for key, record in due_items:
+            await self._retry_single(key, record, current_ts)
+            processed += 1
+        return processed
+
+    async def _retry_single(self, key: str, record: dict, now: float):
+        if key in self._in_flight_retries:
+            return
+        self._in_flight_retries.add(key)
+        try:
+            stream_id = str(record["stream_id"])
+            uid = int(record["uid"])
+            category = str(record.get("category") or "dynamic")
+            offline = bool(record.get("offline", False))
+            sub = self.store.get_subscription(stream_id, uid)
+            if not sub:
+                # Subscription was removed; discard obsolete retry item.
+                async with self.store._write_lock:
+                    raw = copy.deepcopy(self.store.data.get("pending_deliveries", {}))
+                    if isinstance(raw, dict) and raw.pop(key, None) is not None:
+                        self.store.data["pending_deliveries"] = raw
+                        await self.store.save()
+                return
+            payload = self._restore_payload(record["payload"], category)
+            try:
+                await self.send_payload(stream_id, payload, sub, category, offline)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error_text = self._format_error(exc)
+                max_retries = int(record.get("max_retries") if record.get("max_retries") is not None else self.config.push.retry_max_attempts)
+                # Respect updated config when still retrying automatically.
+                configured_max = int(self.config.push.retry_max_attempts)
+                if configured_max > 0:
+                    max_retries = configured_max
+                interval = int(self.config.push.retry_interval_secs)
+                should_notify = False
+                updated_record = None
+                async with self.store._write_lock:
+                    raw = copy.deepcopy(self.store.data.get("pending_deliveries", {}))
+                    if not isinstance(raw, dict) or key not in raw:
+                        return
+                    current = raw[key]
+                    retry_count = int(current.get("retry_count", 0)) + 1
+                    current["retry_count"] = retry_count
+                    current["max_retries"] = max_retries
+                    current["last_attempt_at"] = int(now)
+                    current["last_error"] = error_text
+                    if retry_count >= max_retries:
+                        current["status"] = "failed"
+                        current["next_retry_at"] = 0
+                        should_notify = self.config.push.notify_admin_on_retry_fail and not current.get("notified_admin")
+                    else:
+                        current["status"] = "retrying"
+                        current["next_retry_at"] = now + interval
+                    raw[key] = current
+                    self.store.data["pending_deliveries"] = self._prune_failed(raw)
+                    await self.store.save()
+                    updated_record = copy.deepcopy(current)
+                if updated_record["status"] == "failed":
+                    logger.warning(
+                        "订阅推送重试达到上限(%s/%s)仍失败 stream=%s uid=%s error=%s",
+                        updated_record["retry_count"], max_retries, stream_id, uid, error_text,
+                    )
+                    if should_notify:
+                        await self._notify_admins_and_mark(key, updated_record)
+                else:
+                    logger.warning(
+                        "订阅推送第 %s/%s 次重试失败，将在 %s 秒后再次重试 stream=%s uid=%s error=%s",
+                        updated_record["retry_count"], max_retries, interval, stream_id, uid, error_text,
+                    )
+                return
+
+            # Retry succeeded!
+            async with self.store._write_lock:
+                raw = copy.deepcopy(self.store.data.get("pending_deliveries", {}))
+                if isinstance(raw, dict) and raw.pop(key, None) is not None:
+                    self.store.data["pending_deliveries"] = raw
+                    await self.store.save()
+            await self.store.set_last_success_sub_notify_ts(int(now))
+            logger.info("订阅推送重试成功 stream=%s uid=%s category=%s", stream_id, uid, category)
+            if category == "dynamic" and self.config.ai.enable_summary:
+                try:
+                    await self.summary(stream_id, payload, str(record.get("dyn_id") or ""))
+                except Exception:
+                    logger.exception("AI摘要失败，动态本体已重试推送成功")
+        finally:
+            self._in_flight_retries.discard(key)
+
+    async def _notify_admins_and_mark(self, key: str, record: dict):
+        await self.notify_admins_retry_failed(record)
+        async with self.store._write_lock:
+            raw = copy.deepcopy(self.store.data.get("pending_deliveries", {}))
+            if isinstance(raw, dict) and key in raw:
+                raw[key]["notified_admin"] = True
+                self.store.data["pending_deliveries"] = raw
+                await self.store.save()
+
+    async def notify_admins_retry_failed(self, record: dict):
+        if not self.config.push.notify_admin_on_retry_fail:
+            return
+        admins = [str(value).strip() for value in self.config.access.admin_users if str(value).strip()]
+        if not admins:
+            logger.warning("订阅推送重试达到上限仍失败，但未配置插件管理员 QQ 号，无法发送私聊通知")
+            return
+        stream_id = str(record.get("stream_id") or "")
+        uid = record.get("uid", "")
+        category = str(record.get("category") or "dynamic")
+        offline = bool(record.get("offline", False))
+        kind_label = "动态" if category == "dynamic" else ("下播提醒" if offline else "开播提醒")
+        session_name = stream_id
+        try:
+            for stream in await self.transport.streams():
+                if str(stream.get("stream_id") or stream.get("session_id")) == stream_id:
+                    name = stream.get("group_name") or stream.get("user_cardname") or stream.get("user_nickname")
+                    if name:
+                        session_name = f"{name}（{stream_id}）"
+                    break
+        except Exception:
+            pass
+        up_name = str(record.get("up_name") or "")
+        up_label = f"{up_name}（UID {uid}）" if up_name and up_name != "MaiBot" else f"UID {uid}"
+        retries = int(record.get("retry_count", 0))
+        lines = [
+            "【Bilibili 推送失败提醒】",
+            f"目标聊天：{session_name}",
+            f"订阅 UP 主：{up_label}",
+            f"推送类型：{kind_label}" + (f"（动态 ID：{record['dyn_id']}）" if record.get("dyn_id") else ""),
+        ]
+        if record.get("title"):
+            lines.append(f"标题：{record['title']}")
+        if record.get("url"):
+            lines.append(f"链接：{record['url']}")
+        if retries > 0:
+            lines.append(f"失败情况：首次发送失败后已自动重试 {retries} 次，均未成功")
+        else:
+            lines.append("失败情况：首次发送失败（当前未开启自动重试）")
+        if record.get("last_error"):
+            lines.append(f"最近错误：{record['last_error']}")
+        lines.append("后续新推送不会被阻塞，可在 WebUI「Bilibili 订阅管理」或使用 /bili_pending 手动再次重试或清除记录。")
+        content = "\n".join(lines)
+        for admin_id in admins:
+            try:
+                await self.transport.send_private_text(admin_id, content)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("向管理员 %s 发送推送失败提醒未成功: %s", admin_id, type(exc).__name__)
+
     async def check(self, stream_id: str, uid: int, dyn, live):
         sub = self.store.get_subscription(stream_id, uid)
-        if not sub or self.key(stream_id, uid) in self.pending():
+        if not sub:
             return
         if not self.store.data.get("baselines", {}).get(self.key(stream_id, uid)):
             if not dyn or "items" not in dyn:
@@ -157,7 +507,7 @@ class SubscriptionEngine:
         if dyn:
             parsed = self.parser._parse_and_filter_dynamics(dyn, sub)
             sent = 0
-            # Oldest first: a failed or uncertain send cannot skip a preceding update.
+            # Oldest first; a failed delivery is queued for background retry and does not block newer items.
             for result in reversed(parsed):
                 if not result.dyn_id:
                     continue
@@ -166,8 +516,7 @@ class SubscriptionEngine:
                     continue
                 if sent >= self.config.push.dynamic_limit:
                     break
-                if not await self.deliver(stream_id, sub, result.payload, "dynamic", dyn_id=result.dyn_id):
-                    return
+                await self.deliver(stream_id, sub, result.payload, "dynamic", dyn_id=result.dyn_id)
                 sent += 1
         if live and "live" not in sub.filter_types:
             now_live, started, ended = self.parser._evaluate_live_transition(sub, live)
@@ -247,14 +596,27 @@ class SubscriptionEngine:
                 Path(path).unlink(missing_ok=True)
 
     async def deliver(self, stream_id: str, sub, payload, category: str, offline=False, **state):
-        # Persist before issuing platform sends so a process crash also stays pending.
-        await self.mark_pending(stream_id, sub.uid, category=category, **state)
+        delivery_state = {"stream_id": stream_id, "uid": sub.uid, "category": category, **state}
         try:
             await self.send_payload(stream_id, payload, sub, category, offline)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            logger.warning("订阅投递暂停，需人工确认 stream=%s uid=%s error=%s", stream_id, sub.uid, type(exc).__name__)
+            error_text = self._format_error(exc)
+            # Advance cursor/live state immediately so subsequent updates are never blocked.
+            await self.commit_delivery(delivery_state)
+            record = await self._enqueue_retry(stream_id, sub.uid, payload, category, offline, error_text, **state)
+            if record["status"] == "failed":
+                logger.warning("订阅推送失败且未开启自动重试 stream=%s uid=%s error=%s", stream_id, sub.uid, error_text)
+                if self.config.push.notify_admin_on_retry_fail:
+                    await self._notify_admins_and_mark(record["id"], record)
+            else:
+                logger.warning(
+                    "订阅推送失败，已加入后台重试队列（%s 秒后第 1/%s 次重试，不阻塞后续推送）stream=%s uid=%s error=%s",
+                    self.config.push.retry_interval_secs, self.config.push.retry_max_attempts, stream_id, sub.uid, error_text,
+                )
             return False
-        await self.resolve_pending(stream_id, sub.uid, "ack")
+        await self.commit_delivery(delivery_state)
         await self.store.set_last_success_sub_notify_ts(int(time.time()))
         if category == "dynamic" and self.config.ai.enable_summary:
             try:

@@ -70,7 +70,30 @@ class Transport:
     def require_receipt(result):
         sent = result.get("sent", False) if isinstance(result, dict) else result is True
         if not sent:
-            raise DeliveryUncertain("未取得平台投递确认，请检查群内消息后用 /bili_pending 处理")
+            raise DeliveryUncertain("未取得平台投递确认")
+
+    async def send_private_text(self, user_id: str, text: str):
+        uid = str(user_id).strip()
+        if not uid:
+            raise ValueError("私聊目标 QQ 号不能为空")
+        stream_id = ""
+        try:
+            for stream in await self.streams():
+                if not stream.get("group_id") and str(stream.get("user_id") or "") == uid:
+                    stream_id = str(stream.get("stream_id") or stream.get("session_id") or "")
+                    if stream_id:
+                        break
+        except Exception:
+            stream_id = ""
+        if not stream_id:
+            opened = await self.ctx.chat.open_session(platform="qq", chat_type="private", user_id=uid)
+            if not isinstance(opened, dict) or opened.get("success") is False:
+                raise RuntimeError("无法打开管理员私聊会话")
+            stream = opened.get("stream") if isinstance(opened.get("stream"), dict) else opened
+            stream_id = str(stream.get("stream_id") or stream.get("session_id") or "")
+        if not stream_id:
+            raise RuntimeError("管理员私聊会话缺少聊天流 ID")
+        self.require_receipt(await self.ctx.send.text(text, stream_id, return_details=True))
 
     async def send(self, stream_id: str, segments: list[dict], forward: bool = False, mentions: list[dict] | None = None, sync_history=False):
         mentions = mentions or []
