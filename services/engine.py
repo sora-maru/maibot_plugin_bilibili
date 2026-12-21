@@ -451,12 +451,16 @@ class SubscriptionEngine:
         offline = bool(record.get("offline", False))
         kind_label = "动态" if category == "dynamic" else ("下播提醒" if offline else "开播提醒")
         session_name = stream_id
+        account_id = ""
+        scope = ""
         try:
             for stream in await self.transport.streams():
                 if str(stream.get("stream_id") or stream.get("session_id")) == stream_id:
                     name = stream.get("group_name") or stream.get("user_cardname") or stream.get("user_nickname")
                     if name:
                         session_name = f"{name}（{stream_id}）"
+                    account_id = str(stream.get("account_id") or "")
+                    scope = str(stream.get("scope") or "")
                     break
         except Exception:
             pass
@@ -483,7 +487,7 @@ class SubscriptionEngine:
         content = "\n".join(lines)
         for admin_id in admins:
             try:
-                await self.transport.send_private_text(admin_id, content)
+                await self.transport.send_private_text(admin_id, content, account_id=account_id, scope=scope)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

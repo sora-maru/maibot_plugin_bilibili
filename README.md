@@ -2,7 +2,7 @@
 
 给 MaiBot 用的哔哩哔哩（B站）插件，移植自 [Soulter/astrbot_plugin_bilibili](https://github.com/Soulter/astrbot_plugin_bilibili)，已针对 MaiBot 和 SnowLuma 适配。
 
-当前版本：**1.2.0**｜插件 ID：`github.sora-maru.bilibili`｜支持 **MaiBot 1.4.4–1.4.x**、**SDK 2.23.0+**、**SnowLuma 适配器 1.3.1+**（Python ≥ 3.12）。
+当前版本：**1.3.0**｜插件 ID：`github.sora-maru.bilibili`｜支持 **MaiBot 1.4.4–1.5.x**、**SDK 2.23.0–2.24.0+**、**SnowLuma 适配器 1.3.1+**（已核对 1.3.3，Python ≥ 3.12）。
 
 ## 它能做什么
 
@@ -148,7 +148,7 @@ https://github.com/sora-maru/maibot_plugin_bilibili
 <details>
 <summary>验证说明与开源许可证（AGPL-3.0-only）</summary>
 
-- **验证范围**：本地已完成自动化单元测试、MaiBot 1.4.7 / 1.4.10 清单与 WebUI Schema 校验及浏览器界面检查（详见 [VALIDATION.md](VALIDATION.md)）；真实环境中的 B站风控、QQ 适配器投递及实际账号联调仍以安装后实测为准。更新历史见 [CHANGELOG.md](CHANGELOG.md)。
+- **验证范围**：本地已完成 58 项自动化单元测试（分别覆盖 SDK 2.24.0 与 2.23.0）、MaiBot 1.5.0 / 1.4.7 清单与 WebUI Schema 校验、Runner 组件注册、PluginLoader 隔离加载及浏览器界面检查（详见 [VALIDATION.md](VALIDATION.md)）；真实环境中的 B站风控、QQ 适配器投递及实际账号联调仍以安装后实测为准。更新历史见 [CHANGELOG.md](CHANGELOG.md)。
 - **许可证**：本项目采用 **GNU Affero General Public License v3.0 only（AGPL-3.0-only）**，全文见 [LICENSE](LICENSE)，上游及第三方署名见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 </details>

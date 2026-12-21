@@ -1,5 +1,23 @@
 # 移植版验证记录
 
+## 1.3.0：MaiBot 1.5.0 与 SDK 2.24.0 适配验证（2026-12-21）
+
+- **上游版本核查**：
+  - MaiBot `v1.5.0`（2026-12-20，提交 `63208b6c22e29d8a2918e9624ab1ee3222bbcee7`，Dashboard `1.10.12`，要求 `maibot-plugin-sdk>=2.24.0`、`pillow>=12.3.0`、`aiohttp>=3.14.3`）；
+  - MaiBot Plugin SDK `v2.24.0`（2026-12-09）；
+  - SnowLuma 适配器 `v1.3.3`（核对 `adapter.snowluma.group.get_group_member_info`、`group.get_group_at_all_remain`、`action.call` 别名与签名）。
+- **静态检查与单元测试（模拟宿主 RPC）**：
+  - 在独立隔离环境下分别使用真实 **SDK 2.24.0** 与 **SDK 2.23.0** 运行全量 **58 项 pytest 回归测试**，全部通过；
+  - 新增用例覆盖：`v1.4.11`/`v1.5.0` `post_delivery_errors` 已送达不误重试、多账号场景管理员私聊告警透传 `account_id`/`scope` 路由、全部 6 个配置分组 28 个字段的简体中文标签与说明校验；
+  - `ruff check --select F` 与 `git diff --check` 通过。
+- **真实 MaiBot v1.5.0 源码级契约验证**：
+  - 使用未修改的 **MaiBot v1.5.0** `ManifestValidator` 校验 Host `1.4.4`/`1.4.7`/`1.4.10`/`1.5.0` × SDK `2.23.0`/`2.24.0` 共 8 组组合以及与 `v1.5.0` `pyproject.toml` 的 Python 依赖重叠，全部 **0 错误、0 告警**；
+  - 核对 `v1.5.0` `capabilities/registry.py`、`core.py`、`data.py`、`components.py`、`render.py`、`upload_store.py` 与 `chat.receive.after_process` Hook，本插件声明的 9 项能力与契约全部匹配；
+  - 使用未修改的 **MaiBot v1.5.0**（及下界 `v1.4.7`）`load_webui_extension`、`PluginRunner._build_plugin_registration_payload` 与 `PluginLoader` 验证 16 个组件（`TOOL: 5`、`COMMAND: 1`、`API: 9`、`HOOK_HANDLER: 1`）注册、WebUI 参数绑定及隔离加载与卸载清理，全部通过；
+  - 使用 Edge / Playwright 载入真实 **MaiBot v1.5.0** WebUI SDK、CSP 与 iframe sandbox 验证管理页桌面端与 390px 手机端渲染和按钮交互，无脚本异常且无横向溢出。
+- **尚未在真实运行态实测的路径**：
+  - 尚未在真实运行中的 MaiBot `1.5.0` 完整进程、SnowLuma `1.3.3` 适配器与真实 QQ / B站账号环境中端到端联调（含真实多账号私聊路由、真实浏览器 `render.html2png` 渲染、真实群推失败恢复及真实 B站风控/扫码）。
+
 ## 1.2.0：非阻塞自动重试、失败私聊管理员与文档优化（2026-12-10）
 
 - **55 项 pytest 回归测试全部通过**（Python 3.13 / SDK 2.23.0 / Pillow 13.0.0），覆盖：

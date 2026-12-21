@@ -71,26 +71,47 @@ class Transport:
         sent = result.get("sent", False) if isinstance(result, dict) else result is True
         if not sent:
             raise DeliveryUncertain("未取得平台投递确认")
+        if isinstance(result, dict) and result.get("post_delivery_errors"):
+            logger.warning("消息已送达，但宿主后续步骤有异常: %s", result["post_delivery_errors"])
 
-    async def send_private_text(self, user_id: str, text: str):
+    async def send_private_text(self, user_id: str, text: str, *, account_id: str = "", scope: str = ""):
         uid = str(user_id).strip()
         if not uid:
             raise ValueError("私聊目标 QQ 号不能为空")
         stream_id = ""
+        fallback_stream_id = ""
         try:
             for stream in await self.streams():
                 if not stream.get("group_id") and str(stream.get("user_id") or "") == uid:
-                    stream_id = str(stream.get("stream_id") or stream.get("session_id") or "")
-                    if stream_id:
+                    candidate = str(stream.get("stream_id") or stream.get("session_id") or "")
+                    if not candidate:
+                        continue
+                    if account_id and str(stream.get("account_id") or "") == account_id and (
+                        not scope or str(stream.get("scope") or "") == scope
+                    ):
+                        stream_id = candidate
                         break
+                    if not fallback_stream_id:
+                        fallback_stream_id = candidate
         except Exception:
             stream_id = ""
+        if not stream_id and not account_id:
+            stream_id = fallback_stream_id
         if not stream_id:
-            opened = await self.ctx.chat.open_session(platform="qq", chat_type="private", user_id=uid)
+            open_kwargs = {"platform": "qq", "chat_type": "private", "user_id": uid}
+            if account_id:
+                open_kwargs["account_id"] = account_id
+            if scope:
+                open_kwargs["scope"] = scope
+            opened = await self.ctx.chat.open_session(**open_kwargs)
             if not isinstance(opened, dict) or opened.get("success") is False:
-                raise RuntimeError("无法打开管理员私聊会话")
-            stream = opened.get("stream") if isinstance(opened.get("stream"), dict) else opened
-            stream_id = str(stream.get("stream_id") or stream.get("session_id") or "")
+                if fallback_stream_id:
+                    stream_id = fallback_stream_id
+                else:
+                    raise RuntimeError("无法打开管理员私聊会话")
+            else:
+                stream = opened.get("stream") if isinstance(opened.get("stream"), dict) else opened
+                stream_id = str(stream.get("stream_id") or stream.get("session_id") or "") or fallback_stream_id
         if not stream_id:
             raise RuntimeError("管理员私聊会话缺少聊天流 ID")
         self.require_receipt(await self.ctx.send.text(text, stream_id, return_details=True))

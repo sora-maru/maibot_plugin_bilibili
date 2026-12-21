@@ -1,4 +1,4 @@
-"""MaiBot 1.3.16 / SDK 2.16 entry point. AstrBot is not a runtime dependency."""
+"""MaiBot 1.4.4–1.5.x / SDK 2.23–2.24 entry point. AstrBot is not a runtime dependency."""
 from __future__ import annotations
 
 import asyncio

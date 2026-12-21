@@ -624,3 +624,65 @@ async def test_polling_shares_uid_requests_between_chats(plugin):
     assert set(checked) == {"group-stream", "private-stream"}
     p.client.get_latest_dynamics.assert_awaited_once_with(42)
     p.client.get_live_info_by_uids.assert_awaited_once_with([42])
+
+
+async def test_post_delivery_errors_still_counts_as_sent(plugin):
+    p, host = plugin
+    await subscribe(p)
+    orig_rpc = host.rpc
+
+    async def rpc_with_post_error(method, plugin_id="", payload=None, **kwargs):
+        res = await orig_rpc(method, plugin_id=plugin_id, payload=payload, **kwargs)
+        if method == "cap.call" and payload["capability"].startswith("send."):
+            res = {**res, "post_delivery_errors": ["history_write_failed"]}
+        return res
+
+    p._ctx._rpc_call = rpc_with_post_error
+    await p.engine.check("group-stream", 42, {"items": [dynamic("101"), dynamic("100")]}, None)
+    assert len(host.sent) == 1
+    assert not p.engine.pending()
+    assert p.store.get_subscription("group-stream", 42).last == "101"
+
+
+async def test_private_admin_alert_preserves_multi_account_route(plugin):
+    p, host = plugin
+    host.streams.append(
+        {"stream_id": "group-stream-acct2", "platform": "qq", "group_id": "200", "group_name": "二号群", "account_id": "2000", "user_id": "", "scope": "bot2"}
+    )
+    await subscribe(p, "group-stream-acct2")
+    p.config.access.admin_users = ["1"]
+    p.config.push.retry_max_attempts = 0
+    p.config.push.notify_admin_on_retry_fail = True
+    orig_rpc = host.rpc
+
+    async def rpc(method, plugin_id="", payload=None, **kwargs):
+        if method == "cap.call" and payload["capability"].startswith("send."):
+            host.confirmed = payload["args"].get("stream_id") == "opened-private-1"
+        return await orig_rpc(method, plugin_id=plugin_id, payload=payload, **kwargs)
+
+    p._ctx._rpc_call = rpc
+    await p.engine.check("group-stream-acct2", 42, {"items": [dynamic("101"), dynamic("100")]}, None)
+    open_calls = [c[1]["args"] for c in host.calls if c[1].get("capability") == "chat.open_session"]
+    assert open_calls and open_calls[-1]["account_id"] == "2000" and open_calls[-1]["scope"] == "bot2"
+    assert any(item[1].get("stream_id") == "opened-private-1" for item in host.sent)
+
+
+def test_all_config_sections_and_fields_have_chinese_labels():
+    p = create_plugin()
+    p.set_plugin_config({})
+    schema = p.build_config_schema()
+    sections = schema.get("sections") or {}
+    assert len(sections) == 6
+    total_fields = 0
+    for sec_name, sec_meta in sections.items():
+        title = str(sec_meta.get("title") or sec_meta.get("label") or "")
+        assert title and any("\u4e00" <= ch <= "\u9fff" for ch in title), (sec_name, title)
+        sec_fields = sec_meta.get("fields") or {}
+        assert sec_fields, sec_name
+        for field_name, field_meta in sec_fields.items():
+            total_fields += 1
+            label = str(field_meta.get("label") or "")
+            desc = str(field_meta.get("description") or "")
+            assert label and any("\u4e00" <= ch <= "\u9fff" for ch in label), (sec_name, field_name, label)
+            assert desc and any("\u4e00" <= ch <= "\u9fff" for ch in desc), (sec_name, field_name, desc)
+    assert total_fields == 28
