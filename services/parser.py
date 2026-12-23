@@ -2,7 +2,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from ..log import logger
-from ..core.models import DynamicParseResult, RenderPayload, SubscriptionRecord
+from ..core.models import DynamicParseResult, SubscriptionRecord
 from ..core.utils import create_qrcode
 SECONDS_PER_MINUTE = 60
 SECONDS_PER_HOUR = 3600

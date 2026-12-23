@@ -1,6 +1,9 @@
 # Instance configuration, account credentials and subscription state
 config.toml
 subscriptions.json
+credential.bin
+credential.key
+credential.tmp
 custom_logo.png
 data/
 runtime/

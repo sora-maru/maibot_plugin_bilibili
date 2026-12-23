@@ -116,17 +116,33 @@ class Transport:
             raise RuntimeError("管理员私聊会话缺少聊天流 ID")
         self.require_receipt(await self.ctx.send.text(text, stream_id, return_details=True))
 
-    async def send(self, stream_id: str, segments: list[dict], forward: bool = False, mentions: list[dict] | None = None, sync_history=False):
+    async def send(self, stream_id: str, segments: list[dict], forward: bool = False, mentions: list[dict] | None = None, sync_history=False, skip_mentions: bool = False):
         mentions = mentions or []
+        try:
+            return await self._send(stream_id, segments, forward, mentions, sync_history, skip_mentions)
+        except Exception as exc:
+            mentions_sent = bool(getattr(exc, "skip_mentions", False))
+            if forward and mentions and any(segment.get("type") == "at" and (segment.get("data") or {}).get("target_user_id") == "all" for segment in mentions):
+                mentions_sent = True
+            exc.skip_mentions = mentions_sent
+            raise
+
+    async def _send(self, stream_id, segments, forward, mentions, sync_history, skip_mentions):
         if forward:
             # QQ 合并转发节点中的 @ 不会产生群提醒，必须发送在外部。
-            if mentions:
+            if mentions and not skip_mentions:
                 self.require_receipt(await self.ctx.send.hybrid(mentions, stream_id, return_details=True))
-            stream = await self.session(stream_id)
-            result = await self.ctx.send.forward(
-                [{"user_id": str(stream.get("account_id") or "0"), "nickname": "Bilibili 动态", "segments": segments}],
-                stream_id, return_details=True, sync_to_maisaka_history=sync_history,
-            )
+                skip_mentions = True
+            try:
+                stream = await self.session(stream_id)
+                result = await self.ctx.send.forward(
+                    [{"user_id": str(stream.get("account_id") or "0"), "nickname": "Bilibili 动态", "segments": segments}],
+                    stream_id, return_details=True, sync_to_maisaka_history=sync_history,
+                )
+                self.require_receipt(result)
+            except Exception as exc:
+                exc.skip_mentions = skip_mentions
+                raise
         else:
             result = await self.ctx.send.hybrid(mentions + segments, stream_id, return_details=True, sync_to_maisaka_history=sync_history)
         self.require_receipt(result)

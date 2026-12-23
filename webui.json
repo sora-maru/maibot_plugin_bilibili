@@ -18,6 +18,7 @@
         "state": {
           "api": "page_state"
         },
+        "login_status": {"api": "page_login_status"},
         "up": {
           "api": "page_up_info",
           "parameters": {
@@ -29,6 +30,9 @@
         }
       },
       "actions": {
+        "login_start": {"api": "page_login_start"},
+        "logout": {"api": "page_logout", "confirmation": "确认退出扫码登录？配置中的登录凭据仍会按原规则生效。"},
+        "test": {"api": "page_test", "parameters": {"stream_id": {"type": "string", "required": true}, "uid": {"type": "string", "required": true}}},
         "save": {
           "api": "page_save",
           "parameters": {

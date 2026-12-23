@@ -22,6 +22,8 @@ class BiliSettings(PluginConfigBase):
     __ui_label__ = "账号与网络"
     __ui_order__ = 2
 
+    notify_admin_on_auth_or_risk: bool = Field(default=True, description="登录失效或接口连续触发风控时，私聊提醒权限管理中配置的全部管理员", json_schema_extra={"label": "登录及风控私聊提醒"})
+
     sessdata: str = Field(default="", description="可选，填写 B站 SESSDATA；优先使用扫码登录保存的凭据", json_schema_extra={"label": "哔哩哔哩登录凭据"})
     proxy: str = Field(default="", description="B站请求使用的代理地址，留空则直接连接", json_schema_extra={"label": "网络代理地址"})
     bangumi_token: str = Field(default="", description="可选，填写番组计划（Bangumi）访问令牌", json_schema_extra={"label": "番组计划访问令牌"})

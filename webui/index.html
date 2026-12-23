@@ -10,6 +10,7 @@
 <body><main>
 <div class="toolbar"><div><h1>Bilibili 订阅管理</h1><span class="muted">按聊天管理 UP 主动态与直播提醒</span></div><button id="refresh">刷新</button></div>
 <p id="status">正在连接插件……</p><div id="notice" role="status" aria-live="polite"></div>
+<section class="panel"><h2>B站账号登录</h2><p id="loginstate" role="status">正在读取登录状态</p><button id="login">生成扫码二维码</button><button id="logout">退出登录</button><div><img id="qrcode" alt="请使用哔哩哔哩应用扫码登录" hidden style="width:220px;max-width:100%;height:auto"></div><p class="muted">二维码有效期约三分钟。登录凭据仅加密保存在服务端，不会返回页面。</p></section>
 <section class="panel"><h2>添加或编辑订阅</h2>
 <form id="editor">
 <label for="stream">目标聊天</label><select id="stream" required></select>
@@ -20,34 +21,39 @@
 <p class="muted">保存会覆盖该聊天、该 UP 主的过滤条件与提醒名单。移除 at_all 或 live_atall 后保存即可关闭对应选项。</p>
 <button class="primary" type="submit">保存订阅</button><button id="clear" type="button">清空表单</button>
 </form></section>
-<section class="panel"><div class="toolbar"><h2>当前订阅</h2><span id="count"></span></div><div class="tablewrap"><table><thead><tr><th>聊天 / UID</th><th>过滤与提醒</th><th>操作</th></tr></thead><tbody id="records"></tbody></table></div></section>
+<section class="panel"><div class="toolbar"><h2>当前订阅</h2><span id="count"></span></div><div class="row"><div><label for="search">搜索订阅</label><input id="search" type="search" placeholder="聊天名、昵称、UID 或过滤选项"></div><div><label for="chatfilter">筛选聊天</label><select id="chatfilter"><option value="">全部聊天</option></select></div></div><div class="tablewrap"><table><thead><tr><th>聊天 / UP 主</th><th>过滤与提醒</th><th>操作</th></tr></thead><tbody id="records"></tbody></table></div></section>
 <section class="panel"><h2>推送重试与失败记录</h2><p class="muted">发送失败后会自动按配置间隔重试（默认每 1 分钟一次、最多 3 次），不会堵塞后续新消息；全部重试失败后将私聊通知管理员。你也可以在此手动立即重试或清除记录。</p><div id="pending"></div></section>
 <section class="panel"><h2>卡片样式与头像</h2><div class="row"><div><label for="style">样式</label><select id="style"><option value="template_1">经典风格</option><option value="template_2">B站粉风格</option><option value="simple">简约风格</option></select></div><div><button id="savestyle">切换样式</button></div></div>
 <label for="logo">自定义卡片头像</label><input id="logo" type="file" accept="image/png,image/jpeg,image/webp"><p id="logostate" class="muted"></p><button id="upload">上传头像</button><button id="resetlogo">恢复默认头像</button></section>
 <p class="muted">B站登录：先在插件配置 access.admin_users 填入管理员 QQ 号，再由管理员私聊机器人发送 /bili_login。配置中的 SESSDATA 也可使用。图片卡片需要 MaiBot 的浏览器渲染服务可用，渲染失败时会发送文字与原图。</p>
 </main>
 <script>
-const $=id=>document.getElementById(id);let state=null;
+const $=id=>document.getElementById(id);let state=null,bridgeQueue=Promise.resolve(),loginTimer=null;
+function bridge(method,...args){const request=bridgeQueue.then(()=>maibot[method](...args));bridgeQueue=request.catch(()=>{});return request;}
+function loginStatus(result){const labels={idle:'未进行扫码',pending:'等待扫码与确认',success:'扫码登录成功',timeout:'二维码已过期，请重新生成',error:'扫码失败，请重试'};$('loginstate').textContent=(result.logged_in?'已配置登录凭据':'尚未配置登录凭据')+' · '+(labels[result.status]||'');if(result.status!=='pending'){$('qrcode').hidden=true;$('qrcode').removeAttribute('src');}}
+async function pollLogin(){try{const result=await bridge('query','login_status');loginStatus(result);if(result.status==='pending')loginTimer=setTimeout(pollLogin,2000);else await load();}catch(error){tell('读取扫码状态失败，可点击刷新重试',true);}}
 function tell(text,error=false){$('notice').textContent=text;$('notice').className=error?'danger':'';}
 async function run(fn){const buttons=[...document.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);try{await fn();}catch(e){tell(e.message||String(e),true);}finally{buttons.forEach(b=>b.disabled=false);}}
 function button(label,fn,danger=false){const b=document.createElement('button');b.type='button';b.textContent=label;if(danger)b.className='danger';b.onclick=()=>run(fn);return b;}
-async function action(name,args={}){const result=await maibot.action(name,args);tell(result.message||'操作已完成');await load();return result;}
+async function action(name,args={}){const result=await bridge('action',name,args);tell(result.message||'操作已完成');await load();return result;}
 function clear(){ $('uid').value='';$('options').value='';$('atusers').value='';$('upname').textContent='';}
 async function load(){
- state=await maibot.query('state');const old=$('stream').value;$('stream').replaceChildren();
+ state=await bridge('query','state');const old=$('stream').value;$('stream').replaceChildren();
  for(const s of state.streams){const o=document.createElement('option');o.value=s.stream_id;o.textContent=s.name+' · '+s.stream_id;$('stream').append(o);}if([...$('stream').options].some(o=>o.value===old))$('stream').value=old;
  $('status').textContent=(state.logged_in?'B站凭据已配置':'尚未配置B站凭据')+' · '+state.subscriptions.length+' 条订阅';$('count').textContent=state.subscriptions.length+' 条';$('style').value=state.style;$('logostate').textContent=state.logo_customized?'正在使用自定义头像':'正在使用默认头像';
- $('records').replaceChildren();
- for(const r of state.subscriptions){const tr=document.createElement('tr'),a=document.createElement('td'),b=document.createElement('td'),c=document.createElement('td');a.textContent=r.session_name+' / '+r.uid;const small=document.createElement('small');small.textContent=r.stream_id;a.append(small);b.textContent=(r.options||'不设置过滤')+'\n@订阅者：'+(r.at_users.join(', ')||'无')+(r.pending?' · 有待重试/失败记录':'');
- c.append(button('编辑',async()=>{$('stream').value=r.stream_id;$('uid').value=r.uid;$('options').value=r.options;$('atusers').value=r.at_users.join(' ');$('editor').scrollIntoView({behavior:'smooth'});}),button('删除',()=>action('delete',{stream_id:r.stream_id,uid:r.uid}),true));tr.append(a,b,c);$('records').append(tr);}
- if(!state.subscriptions.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=3;td.textContent='还没有订阅，选择聊天并填写 UID 后保存。';tr.append(td);$('records').append(tr);}
+ const selected=$('chatfilter').value;$('chatfilter').replaceChildren(new Option('全部聊天',''));const chats=new Map(state.streams.map(item=>[item.stream_id,item.name]));for(const record of state.subscriptions)if(!chats.has(record.stream_id))chats.set(record.stream_id,record.session_name);for(const [value,label] of chats)$('chatfilter').append(new Option(label,value));$('chatfilter').value=chats.has(selected)?selected:'';renderRecords();
  $('pending').replaceChildren();for(const p of state.pending){const div=document.createElement('div');const text=document.createElement('p');const st=p.status==='retrying'?`等待自动重试（${p.retry_count||0}/${p.max_retries||3}）`+(p.next_retry_at?' · 下次 '+new Date(p.next_retry_at*1000).toLocaleTimeString():''):p.status==='failed'?`重试已耗尽（${p.retry_count||0}/${p.max_retries||3}）`:'旧版记录';text.textContent='UID '+p.uid+' · '+p.category+' · '+st+' · '+p.stream_id+' · '+new Date((p.last_attempt_at||p.time)*1000).toLocaleString()+(p.last_error?' · '+p.last_error:'');const payload={stream_id:p.stream_id,uid:String(p.uid),task_id:p.id||''};div.append(text,button('立即重试',()=>action('retry',{...payload,resolution:'retry'})),button('清除记录',()=>action('ack',{...payload,resolution:'ack'}),true));$('pending').append(div);}if(!state.pending.length)$('pending').textContent='当前没有待重试或失败的推送记录。';
 }
-$('refresh').onclick=()=>run(load);$('clear').onclick=clear;
+function renderRecords(){if(!state)return;const query=$('search').value.trim().toLocaleLowerCase(),chat=$('chatfilter').value;const records=state.subscriptions.filter(record=>(!chat||record.stream_id===chat)&&[record.session_name,record.up_name,record.uid,record.options,record.stream_id].join(' ').toLocaleLowerCase().includes(query));$('count').textContent=records.length+' / '+state.subscriptions.length+' 条';$('records').replaceChildren();for(const record of records){const row=document.createElement('tr'),name=document.createElement('td'),options=document.createElement('td'),actions=document.createElement('td');name.textContent=record.session_name+' / '+(record.up_name?record.up_name+' · ':'')+'UID '+record.uid;const detail=document.createElement('small');detail.textContent=record.stream_id;name.append(detail);options.textContent=(record.options||'不设置过滤')+' · @订阅者：'+(record.at_users.join(', ')||'无')+(record.pending?' · 有重试记录':'');const args={stream_id:record.stream_id,uid:record.uid};actions.append(button('编辑',async()=>{$('stream').value=record.stream_id;$('uid').value=record.uid;$('options').value=record.options;$('atusers').value=record.at_users.join(' ');$('upname').textContent=record.up_name||'';$('editor').scrollIntoView({behavior:'smooth'});}),button('测试推送',()=>action('test',args)),button('删除',()=>action('delete',args),true));row.append(name,options,actions);$('records').append(row);}if(!records.length){const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=3;cell.textContent='没有匹配的订阅';row.append(cell);$('records').append(row);}}
+$('search').oninput=renderRecords;$('chatfilter').onchange=renderRecords;
+$('login').onclick=()=>run(async()=>{clearTimeout(loginTimer);const result=await bridge('action','login_start');if(result.status==='pending'&&/^data:image\/png;base64,/.test(result.image||'')){$('qrcode').src=result.image;$('qrcode').hidden=false;}$('loginstate').textContent='等待扫码与确认';loginTimer=setTimeout(pollLogin,2000);});
+$('logout').onclick=()=>run(async()=>{clearTimeout(loginTimer);const result=await action('logout');loginStatus(result);});
+window.addEventListener('pagehide',()=>clearTimeout(loginTimer));
+$('refresh').onclick=()=>run(async()=>{await load();clearTimeout(loginTimer);const status=await bridge('query','login_status');loginStatus(status);if(status.status==='pending')loginTimer=setTimeout(pollLogin,2000);});$('clear').onclick=clear;
 $('editor').onsubmit=e=>{e.preventDefault();run(()=>action('save',{stream_id:$('stream').value,uid:$('uid').value,options:$('options').value,at_users:$('atusers').value}));};
-$('lookup').onclick=()=>run(async()=>{const r=await maibot.query('up',{uid:$('uid').value});$('upname').textContent=r.name+'（'+r.uid+'）';});
+$('lookup').onclick=()=>run(async()=>{const r=await bridge('query','up',{uid:$('uid').value});$('upname').textContent=r.name+'（'+r.uid+'）';});
 $('savestyle').onclick=()=>run(()=>action('style',{style:$('style').value}));
 $('resetlogo').onclick=()=>run(()=>action('resetlogo'));
-$('upload').onclick=()=>run(async()=>{const file=$('logo').files[0];if(!file)throw new Error('请先选择 PNG、JPEG 或 WebP 图片');const result=await maibot.upload('logo',file);tell(result.message||'头像已上传');$('logo').value='';await load();});
-(async()=>{try{await maibot.ready;await run(load);}catch(e){tell(e.message||String(e),true);}})();
+$('upload').onclick=()=>run(async()=>{const file=$('logo').files[0];if(!file)throw new Error('请先选择 PNG、JPEG 或 WebP 图片');const result=await bridge('upload','logo',file);tell(result.message||'头像已上传');$('logo').value='';await load();});
+(async()=>{try{await maibot.ready;await run(async()=>{await load();const status=await bridge('query','login_status');loginStatus(status);if(status.status==='pending')loginTimer=setTimeout(pollLogin,2000);});}catch(e){tell(e.message||String(e),true);}})();
 </script></body></html>

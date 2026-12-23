@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import inspect
 import html
@@ -52,6 +53,10 @@ class BilibiliPlugin(MaiBotPlugin):
         self.ready = False
         self.parse_cache = {}
         self.parse_lock = asyncio.Lock()
+        self._auth_notified: set[str] = set()
+        self._page_login_state = "idle"
+        self._login_lock = asyncio.Lock()
+        self._applied_config = None
 
     def spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -66,6 +71,7 @@ class BilibiliPlugin(MaiBotPlugin):
             logger.error("Bilibili 后台任务退出: %s", type(task.exception()).__name__)
 
     async def on_load(self):
+        self._applied_config = self.config.model_copy(deep=True)
         if not self.config.plugin.enabled:
             return
         data_dir = Path(self.ctx.paths.data_dir)
@@ -104,12 +110,50 @@ class BilibiliPlugin(MaiBotPlugin):
         self.login_task = None
 
     async def on_config_update(self, scope: str, config_data: dict, version: str):
-        if scope == "self":
-            requested_style = (config_data.get("push") or {}).get("renderer_template")
-            if self.ready and requested_style and requested_style != self.loaded_config_style:
-                await self.set_style(requested_style)
-            await self.on_unload()
-            await self.on_load()
+        if scope != "self":
+            return
+        previous = self._applied_config or self.config.model_copy(deep=True)
+        self.set_plugin_config(config_data)
+        self._applied_config = self.config.model_copy(deep=True)
+        if previous.plugin.enabled != self.config.plugin.enabled:
+            if self.config.plugin.enabled:
+                await self.on_load()
+            else:
+                await self.on_unload()
+            return
+        if not self.ready:
+            return
+        if (previous.bili.proxy, previous.bili.sessdata) != (self.config.bili.proxy, self.config.bili.sessdata):
+            async with self.engine.lock, self.credentials._refresh_lock:
+                self.client.proxy = self.config.bili.proxy.strip()
+                self.client._apply_proxy()
+                saved = self.store.get_credential()
+                self.client.credential = None
+                if saved or self.config.bili.sessdata:
+                    self.client.set_credential(saved or {"sessdata": self.config.bili.sessdata})
+        if previous.bili.bangumi_token != self.config.bili.bangumi_token:
+            self.tools.update({
+                "bgm_search_subjects_advanced": BgmAdvancedSubjectSearchTool(token=self.config.bili.bangumi_token),
+                "bgm_recommend_hot_subjects": BgmRecommendHotSubjectsTool(token=self.config.bili.bangumi_token),
+                "get_bgm_daily_schedule": BgmDailyTool(token=self.config.bili.bangumi_token),
+            })
+        if previous.push.renderer_template != self.config.push.renderer_template:
+            await self.set_style(self.config.push.renderer_template)
+            self.loaded_config_style = self.config.push.renderer_template
+        self.store.recent_dynamic_cache = self.config.push.recent_dynamic_cache
+
+    async def notify_admins(self, text: str, notified: set[str] | None = None):
+        for admin_id in sorted({str(value).strip() for value in self.config.access.admin_users if str(value).strip()}):
+            if notified is not None and admin_id in notified:
+                continue
+            try:
+                await self.transport.send_private_text(admin_id, text)
+                if notified is not None:
+                    notified.add(admin_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("管理员提醒失败: %s", type(exc).__name__)
 
     def require_ready(self):
         if not self.ready:
@@ -121,6 +165,10 @@ class BilibiliPlugin(MaiBotPlugin):
                 result = await self.credentials.refresh_if_required()
                 if result.status == CredentialRefreshStatus.RELOGIN_REQUIRED:
                     logger.warning("B站凭据需要重新登录，请管理员私聊使用 /bili_login")
+                    if self.config.bili.notify_admin_on_auth_or_risk:
+                        await self.notify_admins("【B站登录失效提醒】请在插件管理页面扫码登录，或私聊发送 /bili_login。", self._auth_notified)
+                elif result.status in {CredentialRefreshStatus.REFRESHED, CredentialRefreshStatus.NOT_REQUIRED}:
+                    self._auth_notified.clear()
                 elif result.status == CredentialRefreshStatus.FAILED:
                     logger.warning("B站凭据维护失败，下一周期重试")
             except asyncio.CancelledError:
@@ -210,24 +258,14 @@ class BilibiliPlugin(MaiBotPlugin):
                 await self.require_manage(user_id, group_id, is_local_operator, global_only=True)
                 if group_id:
                     raise ValueError("请在私聊中扫码登录B站")
-                if self.login_task and not self.login_task.done():
-                    raise ValueError("已有扫码登录任务，请先完成扫码或等待过期")
-                self.login_task = self.spawn(self.login(stream_id))
+                async with self._login_lock:
+                    if self.login_task and not self.login_task.done():
+                        raise ValueError("已有扫码登录任务，请先完成扫码或等待过期")
+                    self.login_task = self.spawn(self.login(stream_id))
                 reply = "正在生成B站登录二维码……"
             elif action == "bili_logout":
                 await self.require_manage(user_id, group_id, is_local_operator, global_only=True)
-                if self.login_task and not self.login_task.done():
-                    self.login_task.cancel()
-                    await asyncio.gather(self.login_task, return_exceptions=True)
-                async with self.engine.lock, self.credentials._refresh_lock:
-                    success = await self.client.logout()
-                    self.client.credential = None
-                    await self.store.clear_credential()
-                    if self.config.bili.sessdata:
-                        self.client.set_credential({"sessdata": self.config.bili.sessdata})
-                reply = "本地扫码凭据已清除；" + ("服务端已退出登录。" if success else "服务端退出未确认。")
-                if self.config.bili.sessdata:
-                    reply += "当前恢复使用配置中的 SESSDATA。"
+                reply = (await self.page_logout())["message"]
             elif action == "bili_card_style":
                 await self.require_manage(user_id, group_id, is_local_operator, global_only=True)
                 if not args:
@@ -241,7 +279,7 @@ class BilibiliPlugin(MaiBotPlugin):
                 records = data["subscriptions"]
                 if action == "bili_sub_list":
                     records = [r for r in records if r["stream_id"] == stream_id]
-                reply = "\n\n".join(f"{r['session_name']}｜UID {r['uid']}\n{r['options']}\n@订阅者：{', '.join(r['at_users']) or '无'}" for r in records) or "当前没有订阅"
+                reply = "\n\n".join(f"{r['session_name']}｜{r['up_name'] + ' · ' if r['up_name'] else ''}UID {r['uid']}\n{r['options']}\n@订阅者：{', '.join(r['at_users']) or '无'}" for r in records) or "当前没有订阅"
             elif action == "bili_sub":
                 if not args:
                     raise ValueError("用法：/bili_sub UID [选项]")
@@ -277,16 +315,7 @@ class BilibiliPlugin(MaiBotPlugin):
                 await self.require_manage(user_id, group_id, is_local_operator)
                 if not args:
                     raise ValueError("用法：/bili_sub_test UID")
-                uid = parse_bilibili_uid(args[0])
-                dyn = await self.client.get_latest_dynamics(uid)
-                if not dyn:
-                    raise ValueError("没有取得动态，请检查B站登录状态")
-                sub = copy.deepcopy(self.store.get_subscription(stream_id, uid) or SubscriptionRecord(uid=uid))
-                sub.last, sub.recent_ids = "", []
-                payload = next((r.payload for r in self.parser._parse_and_filter_dynamics(dyn, sub) if r.has_payload()), None)
-                if not payload:
-                    raise ValueError("没有可测试的动态，可能全部被过滤或类型暂不支持")
-                await self.engine.send_payload(stream_id, payload)  # 测试不更新游标，也不触发 @。
+                await self.page_test(stream_id, args[0])
             elif action == "bili_pending":
                 await self.require_manage(user_id, group_id, is_local_operator)
                 if len(args) == 2:
@@ -333,8 +362,9 @@ class BilibiliPlugin(MaiBotPlugin):
                 result = await client.poll()
                 if result.is_done:
                     async with self.engine.lock, self.credentials._refresh_lock:
-                        self.client.set_credential(result.credential)
                         await self.store.set_credential(result.credential)
+                        self.client.set_credential(result.credential)
+                        self._auth_notified.clear()
                     await self.transport.send(stream_id, [text_segment("B站登录成功，凭据已保存。")])
                     return
                 if result.is_timeout:
@@ -430,6 +460,7 @@ class BilibiliPlugin(MaiBotPlugin):
                 options = sub.filter_types + [shlex.quote(r) for r in sub.filter_regex]
                 options += [name for name, enabled in (("at_all", sub.at_all), ("live_atall", sub.live_atall)) if enabled]
                 records.append({"stream_id": stream_id, "session_name": names.get(stream_id, "离线聊天"), "uid": str(sub.uid),
+                                "up_name": sub.up_name,
                                 "options": " ".join(options), "at_users": sub.at_sub_users,
                                 "pending": (stream_id, sub.uid) in pending_pairs})
         public_pending = [
@@ -439,6 +470,94 @@ class BilibiliPlugin(MaiBotPlugin):
         return {"subscriptions": records, "streams": [{"stream_id": str(s.get("stream_id") or s.get("session_id")), "name": names[str(s.get("stream_id") or s.get("session_id"))]} for s in streams],
                 "pending": public_pending, "logged_in": self.client.credential is not None,
                 "style": self.renderer.style, "running": self.ready, "logo_customized": Path(self.logo.custom_path).is_file()}
+
+    @API("page_test", version="1")
+    async def page_test(self, stream_id: str, uid: str):
+        self.require_ready()
+        await self.transport.session(stream_id)
+        uid_int = parse_bilibili_uid(uid)
+        dyn = await self.client.get_latest_dynamics(uid_int)
+        if not dyn:
+            raise ValueError("没有取得动态，请检查登录状态")
+        sub = copy.deepcopy(self.store.get_subscription(stream_id, uid_int) or SubscriptionRecord(uid=uid_int))
+        sub.last, sub.recent_ids = "", []
+        payload = next((item.payload for item in self.parser._parse_and_filter_dynamics(dyn, sub) if item.has_payload()), None)
+        if not payload:
+            raise ValueError("没有可测试的动态，可能全部被过滤或类型暂不支持")
+        await self.engine.send_payload(stream_id, payload)
+        return {"message": "测试推送已发送，不更新游标且不触发提醒"}
+
+    @API("page_login_status", version="1")
+    async def page_login_status(self):
+        self.require_ready()
+        return {"status": self._page_login_state, "logged_in": self.client.credential is not None}
+
+    @API("page_login_start", version="1")
+    async def page_login_start(self):
+        self.require_ready()
+        async with self._login_lock:
+            if self.login_task and not self.login_task.done():
+                raise ValueError("已有扫码登录任务，请完成扫码或等待过期")
+            qr = None
+            try:
+                client = BiliQrLoginClient(proxy=self.config.bili.proxy)
+                qr = await client.generate_qrcode()
+                encoded = await asyncio.to_thread(lambda: base64.b64encode(Path(qr.image_path).read_bytes()).decode("ascii"))
+                self._page_login_state = "pending"
+                self.login_task = self.spawn(self._page_login_poll(client))
+                return {"status": "pending", "image": "data:image/png;base64," + encoded}
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._page_login_state = "error"
+                logger.warning("网页扫码生成失败: %s", type(exc).__name__)
+                raise ValueError("生成二维码失败，请稍后重试") from None
+            finally:
+                if qr:
+                    Path(qr.image_path).unlink(missing_ok=True)
+
+    async def _page_login_poll(self, client):
+        try:
+            deadline = time.monotonic() + 180
+            while time.monotonic() < deadline:
+                result = await client.poll()
+                if result.is_done:
+                    async with self.engine.lock, self.credentials._refresh_lock:
+                        await self.store.set_credential(result.credential)
+                        self.client.set_credential(result.credential)
+                        self._auth_notified.clear()
+                    self._page_login_state = "success"
+                    return
+                if result.is_timeout:
+                    break
+                await asyncio.sleep(2)
+            self._page_login_state = "timeout"
+        except asyncio.CancelledError:
+            self._page_login_state = "idle"
+            raise
+        except Exception as exc:
+            self._page_login_state = "error"
+            logger.warning("网页扫码登录失败: %s", type(exc).__name__)
+
+    @API("page_logout", version="1")
+    async def page_logout(self):
+        self.require_ready()
+        async with self._login_lock:
+            if self.login_task and not self.login_task.done():
+                self.login_task.cancel()
+                await asyncio.gather(self.login_task, return_exceptions=True)
+            async with self.engine.lock, self.credentials._refresh_lock:
+                success = await self.client.logout()
+                await self.store.clear_credential()
+                self.client.credential = None
+                if self.config.bili.sessdata:
+                    self.client.set_credential({"sessdata": self.config.bili.sessdata})
+            self._page_login_state = "idle"
+            self._auth_notified.clear()
+        message = "本地扫码凭据已清除；" + ("服务端已退出登录。" if success else "服务端退出未确认。")
+        if self.config.bili.sessdata:
+            message += "当前恢复使用配置中的 SESSDATA。"
+        return {"status": "idle", "logged_in": self.client.credential is not None, "message": message}
 
     @API("page_save", version="1")
     async def page_save(self, stream_id: str, uid: str, options: str = "", at_users: str = ""):
@@ -486,6 +605,8 @@ class BilibiliPlugin(MaiBotPlugin):
         info, _ = await self.client.get_user_info(parse_bilibili_uid(uid))
         if not info:
             raise ValueError("无法取得UP主资料，请检查UID及B站登录状态")
+        for stream_id in list(self.store.get_all_subscriptions()):
+            await self.store.update_up_name(stream_id, parse_bilibili_uid(uid), str(info.get("name") or ""))
         return {"uid": str(info.get("mid")), "name": str(info.get("name") or ""), "profile_url": f"https://space.bilibili.com/{info.get('mid')}"}
 
     @API("page_logo_upload", version="1")

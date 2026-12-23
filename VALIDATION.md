@@ -1,5 +1,13 @@
 # 移植版验证记录
 
+## 1.4.0：功能升级与工程验证（2026-12-23）
+
+- `pytest tests -q`：Python 3.13 / SDK 2.23.0，共 89 项全部通过；使用 `MAIBOT_PLUGIN_SDK_PATH` 切换 SDK 2.24.0 后同样 89 项全部通过。
+- `ruff check --select F .` 与 `git diff --check` 通过。
+- `tools/check_host_contract.py` 使用未修改 MaiBot v1.5.0 源码完成 Host `1.4.4/1.4.7/1.4.10/1.4.11/1.5.0` × SDK `2.23.0/2.24.0` 共 10 组 Manifest 校验，0 错误、0 警告；WebUI Schema、9 项能力、20 个组件、`PluginRunner._build_plugin_registration_payload`、`PluginLoader` 隔离导入全部通过。
+- `tools/check_webui.py` 使用 MaiBot v1.5.0 的真实 WebUI SDK/CSP/iframe sandbox 和 Edge headless 验证桌面 1280px、手机 390px；搜索、聊天筛选、测试推送、扫码轮询、退出登录、重试/清除交互通过，最大桥接并发 1、无脚本错误、无横向溢出。
+- 尚未在真实运行的 MaiBot、SnowLuma、QQ/B站账号中联调真实扫码、风控响应、群推回执和图片渲染；上述浏览器接口为宿主 SDK 夹具，真实 WebUI 结构与 CSP 为原始宿主源码。
+
 ## 1.3.0：MaiBot 1.5.0 与 SDK 2.24.0 适配验证（2026-12-21）
 
 - **上游版本核查**：

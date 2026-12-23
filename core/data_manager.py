@@ -8,6 +8,7 @@ from ..log import logger
 
 from .constant import DEFAULT_CFG, RECENT_DYNAMIC_CACHE
 from .models import SubscriptionRecord
+from .credential_store import CredentialStore
 
 
 class DataManager:
@@ -18,11 +19,13 @@ class DataManager:
     def __init__(self, data_dir, recent_dynamic_cache: int = RECENT_DYNAMIC_CACHE):
         self.recent_dynamic_cache = recent_dynamic_cache
         self.path = os.path.join(str(data_dir), "subscriptions.json")
+        self.credential_store = CredentialStore(data_dir)
         self._write_lock = asyncio.Lock()
         self._save_lock = asyncio.Lock()
         self.data = self._load_data()
         self._normalize_subscriptions()
         self._normalize_runtime_fields()
+        self._migrate_credential()
 
     def _load_data(self) -> Dict[str, Any]:
         """
@@ -62,8 +65,20 @@ class DataManager:
                 normalized[sub_user] = records
         self.data["bili_sub_list"] = normalized
 
+    def _migrate_credential(self) -> None:
+        legacy = self.data.get("credential")
+        if isinstance(legacy, dict):
+            try:
+                self.credential_store.save(legacy)
+                self.data.pop("credential", None)
+                self._write_text(self.path, json.dumps(self._serialize_data(), ensure_ascii=False, indent=2))
+            except Exception as exc:
+                logger.warning("凭据迁移失败: %s", type(exc).__name__)
+                raise RuntimeError("凭据迁移失败，原数据已保留，请检查密钥和目录权限") from None
+
     def _serialize_data(self) -> Dict[str, Any]:
         payload = dict(self.data)
+        payload.pop("credential", None)
         payload["bili_sub_list"] = {
             sub_user: [record.to_dict() for record in records]
             for sub_user, records in self.get_all_subscriptions().items()
@@ -141,6 +156,7 @@ class DataManager:
             existing = self.get_subscription(sub_user, sub_data.uid)
             if existing:
                 existing.last = sub_data.last
+                existing.up_name = sub_data.up_name or existing.up_name
                 existing.is_live = sub_data.is_live
                 existing.filter_types = list(sub_data.filter_types)
                 existing.filter_regex = list(sub_data.filter_regex)
@@ -188,7 +204,11 @@ class DataManager:
         """
         获取保存的凭据。
         """
-        return self.data.get("credential")
+        try:
+            return self.credential_store.load()
+        except Exception as exc:
+            logger.warning("读取加密凭据失败: %s", type(exc).__name__)
+            return None
 
     def get_last_success_sub_notify_ts(self) -> int:
         parsed_ts = int(self.data.get("last_success_sub_notify_ts", 0))
@@ -207,15 +227,27 @@ class DataManager:
         """
         if credential_data is None:
             raise ValueError("credential_data 不能为空")
-        self.data["credential"] = credential_data
-        await self.save()
+        async with self._write_lock:
+            await asyncio.to_thread(self.credential_store.save, dict(credential_data))
+            self.data.pop("credential", None)
+            await self.save()
 
     async def clear_credential(self):
         """清除保存的凭据。"""
         async with self._write_lock:
-            if "credential" in self.data:
-                del self.data["credential"]
-                await self.save()
+            self.data.pop("credential", None)
+            await asyncio.to_thread(self.credential_store.clear)
+            await self.save()
+
+    async def update_up_name(self, sub_user: str, uid: int, up_name: str) -> bool:
+        sub = self.get_subscription(sub_user, uid)
+        value = str(up_name or "").strip()
+        if not sub or not value or sub.up_name == value:
+            return False
+        async with self._write_lock:
+            sub.up_name = value
+            await self.save()
+        return True
 
     async def update_last_dynamic_id(self, sub_user: str, uid: int, dyn_id: str):
         """

@@ -6,6 +6,7 @@ import copy
 import html
 import time
 import uuid
+import random
 from pathlib import Path
 
 from ..core.constant import BANNER_PATH
@@ -33,6 +34,10 @@ class SubscriptionEngine:
         self.silent_until = 0.0
         self.summary_cache = {}
         self._in_flight_retries: set[str] = set()
+        self._poll_backoff: dict[int, float] = {}
+        self.due: dict[int, float] = {}
+        self._risk_notified_at = -float("inf")
+        self._risk_polls = 0
 
     @property
     def config(self):
@@ -156,6 +161,7 @@ class SubscriptionEngine:
             "title": str(payload.title or ""),
             "url": str(payload.url or ""),
             "payload": self._compact_payload(payload, category),
+            "skip_mentions": bool(state.pop("skip_mentions", False)),
             **state,
         }
         async with self.store._write_lock:
@@ -266,7 +272,7 @@ class SubscriptionEngine:
         return True
 
     async def start(self):
-        due = {}
+        due = self.due
         gap_until = 0.0
         last = self.store.get_last_success_sub_notify_ts()
         if self.config.push.reconnect_silent and last and time.time() - last > 21600:
@@ -279,39 +285,74 @@ class SubscriptionEngine:
                     for sub in list(records):
                         targets.setdefault(sub.uid, []).append(stream_id)
                 due = {uid: due.get(uid, 0) for uid in targets}
+                self.due = due
                 now = time.monotonic()
                 ready = [uid for uid in targets if due[uid] <= now]
                 if not ready or now < gap_until:
                     await asyncio.sleep(1)
                     continue
-                uid = min(ready, key=lambda item: (due[item], item))
+                batch_uids = sorted(ready, key=lambda item: (due[item], item))[:50]
                 # UID-level requests are shared across all subscribed chats.
                 if self.client.credential is None:
                     await asyncio.sleep(5)
                     continue
-                dyn = await self.client.get_latest_dynamics(uid)
-                live = None
-                if any("live" not in (self.store.get_subscription(s, uid).filter_types if self.store.get_subscription(s, uid) else ["live"]) for s in targets[uid]):
+                live_uids = [item for item in batch_uids if any("live" not in (self.store.get_subscription(s, item).filter_types if self.store.get_subscription(s, item) else ["live"]) for s in targets[item])]
+                live_map = {}
+                live_failed = False
+                poll_risk = False
+                if live_uids:
                     try:
-                        live = await self.client.get_live_info_by_uids([uid])
+                        result = await self.client.get_live_info_by_uids(live_uids)
+                        live_map = result if isinstance(result, dict) else {}
+                        if len(live_uids) == 1 and "live_status" in live_map:
+                            live_map = {str(live_uids[0]): live_map}
+                        live_failed = result is None
                     except Exception as exc:
-                        logger.warning("直播查询失败 uid=%s: %s", uid, type(exc).__name__)
-                for stream_id in targets[uid]:
-                    try:
-                        async with self.lock:
-                            await self.check(stream_id, uid, dyn, live)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        logger.exception("处理订阅失败 stream=%s uid=%s", stream_id, uid)
-                finished = time.monotonic()
-                due[uid] = finished + self.config.push.interval_secs
-                gap_until = finished + self.config.push.task_gap_secs
+                        live_failed = True
+                        if not getattr(self.client, "last_error_signal", ""):
+                            self.client.record_request_error(exc)
+                        logger.warning("直播批量查询失败: %s", type(exc).__name__)
+                    poll_risk = live_failed and bool(self.client.last_error_signal)
+                for uid in batch_uids:
+                    dyn = await self.client.get_latest_dynamics(uid)
+                    uid_risk = poll_risk or (dyn is None and bool(self.client.last_error_signal))
+                    self._risk_polls = self._risk_polls + 1 if uid_risk else 0
+                    await self.notify_risk()
+                    live = live_map.get(str(uid), live_map.get(uid))
+                    for stream_id in targets[uid]:
+                        try:
+                            async with self.lock:
+                                await self.check(stream_id, uid, dyn, live)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            logger.exception("处理订阅失败 stream=%s uid=%s", stream_id, uid)
+                    finished = time.monotonic()
+                    due[uid] = finished + self.poll_delay(uid, dyn is not None and not live_failed)
+                    gap_until = finished + self.config.push.task_gap_secs
+                    if uid != batch_uids[-1]:
+                        await asyncio.sleep(self.config.push.task_gap_secs)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("B站轮询异常")
                 await asyncio.sleep(5)
+
+    def poll_delay(self, uid: int, success: bool) -> float:
+        if success:
+            self._poll_backoff.pop(uid, None)
+            return float(self.config.push.interval_secs)
+        delay = min(3600.0, max(float(self.config.push.interval_secs), self._poll_backoff.get(uid, 0.0) * 2))
+        self._poll_backoff[uid] = delay
+        return min(3600.0, delay + random.uniform(0, delay * 0.2))
+
+    async def notify_risk(self):
+        if max(self._risk_polls, getattr(self.client, "risk_count", 0)) < 3 or time.monotonic() - self._risk_notified_at < 21600:
+            return
+        if not self.config.bili.notify_admin_on_auth_or_risk:
+            return
+        await self.plugin.notify_admins("【B站风控提醒】接口连续触发登录或风控限制，插件将退避重试。请检查登录状态、请求频率与网络。")
+        self._risk_notified_at = time.monotonic()
 
     async def retry_loop(self):
         """Background loop that retries failed deliveries without blocking normal polling."""
@@ -365,7 +406,7 @@ class SubscriptionEngine:
                 return
             payload = self._restore_payload(record["payload"], category)
             try:
-                await self.send_payload(stream_id, payload, sub, category, offline)
+                await self.send_payload(stream_id, payload, sub, category, offline, skip_mentions=bool(record.get("skip_mentions")))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -388,6 +429,7 @@ class SubscriptionEngine:
                     current["max_retries"] = max_retries
                     current["last_attempt_at"] = int(now)
                     current["last_error"] = error_text
+                    current["skip_mentions"] = bool(current.get("skip_mentions") or getattr(exc, "skip_mentions", False))
                     if retry_count >= max_retries:
                         current["status"] = "failed"
                         current["next_retry_at"] = 0
@@ -497,6 +539,12 @@ class SubscriptionEngine:
         sub = self.store.get_subscription(stream_id, uid)
         if not sub:
             return
+        name = str((live or {}).get("uname") or "")
+        for item in (dyn or {}).get("items") or []:
+            name = str(((item.get("modules") or {}).get("module_author") or {}).get("name") or name)
+            if name:
+                break
+        await self.store.update_up_name(stream_id, uid, name)
         if not self.store.data.get("baselines", {}).get(self.key(stream_id, uid)):
             if not dyn or "items" not in dyn:
                 return
@@ -576,16 +624,20 @@ class SubscriptionEngine:
             return [at_segment("all"), text_segment(" ")]
         return [segment for user in sub.at_sub_users for segment in (at_segment(user), text_segment(" "))]
 
-    async def send_payload(self, stream_id: str, payload: RenderPayload, sub=None, category="dynamic", offline=False):
+    async def send_payload(self, stream_id: str, payload: RenderPayload, sub=None, category="dynamic", offline=False, skip_mentions=False):
         path = None
         try:
             if self.config.push.render_as_image:
                 path = await self.plugin.renderer.render_dynamic(payload)
-            mentions = await self.mentions(stream_id, sub, category, offline) if sub else []
+            mentions = await self.mentions(stream_id, sub, category, offline) if sub and not skip_mentions else []
             if path and not await asyncio.to_thread(is_height_valid, path):
                 if mentions:
                     await self.transport.send(stream_id, mentions)
-                await self.transport.send_file(stream_id, path, f"bilibili-{int(time.time())}.png")
+                try:
+                    await self.transport.send_file(stream_id, path, f"bilibili-{int(time.time())}.png")
+                except Exception as exc:
+                    exc.skip_mentions = bool(mentions)
+                    raise
                 return
             if path:
                 encoded = await asyncio.to_thread(lambda: base64.b64encode(Path(path).read_bytes()).decode("ascii"))
@@ -609,7 +661,7 @@ class SubscriptionEngine:
             error_text = self._format_error(exc)
             # Advance cursor/live state immediately so subsequent updates are never blocked.
             await self.commit_delivery(delivery_state)
-            record = await self._enqueue_retry(stream_id, sub.uid, payload, category, offline, error_text, **state)
+            record = await self._enqueue_retry(stream_id, sub.uid, payload, category, offline, error_text, skip_mentions=bool(getattr(exc, "skip_mentions", False)), **state)
             if record["status"] == "failed":
                 logger.warning("订阅推送失败且未开启自动重试 stream=%s uid=%s error=%s", stream_id, sub.uid, error_text)
                 if self.config.push.notify_admin_on_retry_fail:

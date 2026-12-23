@@ -1,3 +1,4 @@
+import re
 from typing import Any, Dict, Optional, Tuple
 
 import aiohttp
@@ -23,6 +24,9 @@ class BiliClient:
         self.proxy = (proxy or "").strip()
         self._apply_proxy()
         self.credential = None
+        self.risk_count = 0
+        self.last_error_signal = ""
+        self.user_names: dict[int, str] = {}
         if credential_dict:
             self.credential = self._build_credential(credential_dict)
         elif sessdata:
@@ -37,7 +41,7 @@ class BiliClient:
         try:
             request_settings.set_proxy(self.proxy)
         except Exception as e:
-            logger.warning(f"设置 Bilibili 请求代理失败: {e}")
+            logger.warning("设置 Bilibili 请求代理失败: %s", type(e).__name__)
 
     def _build_credential(self, credential_data: Dict[str, Any]) -> Credential:
         """
@@ -57,6 +61,7 @@ class BiliClient:
         设置凭据。
         """
         self.credential = self._build_credential(credential_dict)
+        self.mark_request_success()
 
     def get_credential_dict(self) -> Optional[Dict[str, Any]]:
         """
@@ -97,7 +102,7 @@ class BiliClient:
             # 成功时 data 为 {"redirectUrl": ...}；账号未登录 (code -101) 时 data 为 None
             return isinstance(resp, dict) and "redirectUrl" in resp
         except Exception as e:
-            logger.error(f"调用退出登录接口失败: {e}")
+            logger.error("调用退出登录接口失败: %s", type(e).__name__)
             return False
 
     def get_user(self, uid: int) -> user.User:
@@ -133,7 +138,8 @@ class BiliClient:
                 online = {"total": "未知"}
             return {"info": info, "online": online}
         except Exception as e:
-            logger.error(f"获取视频信息失败 (BVID: {bvid}): {e}")
+            self.record_request_error(e)
+            logger.error("获取视频信息失败: %s", type(e).__name__)
             return None
 
     async def get_hot_videos(
@@ -146,7 +152,8 @@ class BiliClient:
             self._apply_proxy()
             return await hot.get_hot_videos(pn=pn, ps=ps)
         except Exception as e:
-            logger.error(f"获取热门视频失败 (pn={pn}, ps={ps}): {e}")
+            self.record_request_error(e)
+            logger.error("获取热门视频失败: %s", type(e).__name__)
             return None
 
     async def search_videos(
@@ -173,7 +180,8 @@ class BiliClient:
                 video_zone_type=video_zone_type,
             )
         except Exception as e:
-            logger.error(f"搜索视频失败 (keyword={keyword}, order={order}): {e}")
+            self.record_request_error(e)
+            logger.error("搜索视频失败: %s", type(e).__name__)
             return None
 
     async def get_latest_dynamics(self, uid: int) -> Optional[Dict[str, Any]]:
@@ -183,9 +191,15 @@ class BiliClient:
         try:
             self._apply_proxy()
             u: user.User = self.get_user(uid)
-            return await u.get_dynamics_new()
+            result = await u.get_dynamics_new()
+            if isinstance(result, dict) and result.get("code") in {412, -352, -412, -101}:
+                self.record_request_error(RuntimeError(str(result["code"])))
+                return None
+            self.mark_request_success()
+            return result
         except Exception as e:
-            logger.error(f"获取用户动态失败 (UID: {uid}): {e}")
+            self.record_request_error(e)
+            logger.error("获取用户动态失败 uid=%s: %s", uid, type(e).__name__)
             return None
 
     async def get_live_info(self, uid: int) -> Optional[Dict[str, Any]]:
@@ -198,7 +212,8 @@ class BiliClient:
             # 上游接口同u.get_user_info，即"https://api.bilibili.com/x/space/wbi/acc/info"，412的诱因
             return await u.get_live_info()
         except Exception as e:
-            logger.error(f"获取直播间信息失败 (UID: {uid}): {e}")
+            self.record_request_error(e)
+            logger.error("获取直播间信息失败 uid=%s: %s", uid, type(e).__name__)
             return None
 
     async def get_live_info_by_uids(self, uids: list[int]) -> Optional[Dict[str, Any]]:
@@ -211,11 +226,45 @@ class BiliClient:
             "comment": "通过主播uid列表获取直播间状态信息（是否在直播、房间号等）",
         }
         params: Dict[str, list[int]] = {"uids[]": uids}
-        resp = await Api(**API_CONFIG, no_csrf=True).update_params(**params).result
-        if not isinstance(resp, dict) or not resp:
+        try:
+            resp = await Api(**API_CONFIG, no_csrf=True).update_params(**params).result
+        except Exception as exc:
+            self.record_request_error(exc)
+            raise
+        if isinstance(resp, dict) and resp.get("code") in {412, -352, -412, -101}:
+            self.record_request_error(RuntimeError(str(resp["code"])))
             return None
-        live_room = next(iter(resp.values()))
-        return live_room
+        if not isinstance(resp, dict):
+            return None
+        self.mark_request_success()
+        return resp
+
+    @staticmethod
+    def _risk_signal(exc: Exception) -> str:
+        for attribute in ("status", "status_code", "code"):
+            value = getattr(exc, attribute, None)
+            if str(value) in {"412", "-352", "-412", "-101"}:
+                return str(value)
+        text = str(exc).lower()
+        for code in ("-352", "-412", "-101", "412"):
+            if re.search(rf"(?<!\d){re.escape(code)}(?!\d)", text):
+                return code
+        status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+        return "412" if status == 412 else ""
+
+    def record_request_error(self, exc: Exception) -> bool:
+        signal = self._risk_signal(exc)
+        if not signal:
+            self.risk_count = 0
+            self.last_error_signal = ""
+            return False
+        self.last_error_signal = signal
+        self.risk_count += 1
+        return True
+
+    def mark_request_success(self) -> None:
+        self.risk_count = 0
+        self.last_error_signal = ""
 
     async def get_user_info(self, uid: int) -> Tuple[Dict[str, Any] | None, str]:
         """
@@ -224,14 +273,20 @@ class BiliClient:
         try:
             u: user.User = self.get_user(uid)
             info = await u.get_user_info()
+            if isinstance(info, dict) and info.get("name"):
+                self.user_names[uid] = str(info["name"])
+                if len(self.user_names) > 1024:
+                    self.user_names.pop(next(iter(self.user_names)))
+            self.mark_request_success()
             return info, ""
         except Exception as e:
+            self.record_request_error(e)
             error = e.args[0] if e.args else None
             if isinstance(error, dict) and error.get("code") == -404:
                 logger.warning(f"无法找到用户 (UID: {uid})")
                 return None, "啥都木有 (´;ω;`)"
             else:
-                logger.error(f"获取用户信息失败 (UID: {uid}): {e}")
+                logger.error("获取用户信息失败 uid=%s: %s", uid, type(e).__name__)
                 return None, f"获取 UP 主信息失败: {type(e).__name__}"
 
     async def b23_to_bv(self, url: str) -> Optional[str]:
@@ -252,5 +307,6 @@ class BiliClient:
                             base_url: str = location_url.split("?", 1)[0]
                             return base_url
             except Exception as e:
-                logger.error(f"解析b23链接失败 (URL: {url}): {e}")
+                self.record_request_error(e)
+                logger.error("解析短链接失败: %s", type(e).__name__)
                 return url

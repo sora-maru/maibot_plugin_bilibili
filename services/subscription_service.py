@@ -56,6 +56,12 @@ class SubscriptionService:
         dyn = await self.bili_client.get_latest_dynamics(uid)
         if not dyn:
             return False
+        items = dyn.get("items") or []
+        for item in items:
+            name = str(((item.get("modules") or {}).get("module_author") or {}).get("name") or "").strip()
+            if name:
+                await self.data_manager.update_up_name(sub_user, uid, name)
+                break
         result_list = self.parse_dynamics(dyn, record)
         for result in reversed(result_list):
             if result.dyn_id:
@@ -93,6 +99,7 @@ class SubscriptionService:
                 record = self.data_manager.get_subscription(sub_user, uid)
                 if not record:
                     raise RuntimeError("subscription missing after update")
+                await self.data_manager.update_up_name(sub_user, uid, self.bili_client.user_names.get(uid, ""))
                 return SubscriptionApplyResult(
                     record=record, updated=True, initialized=False
                 )
@@ -105,6 +112,7 @@ class SubscriptionService:
                 at_all=bool(at_all),
                 at_sub_users=add_sub_users,
             )
+            record.up_name = self.bili_client.user_names.get(uid, "")
             await self.data_manager.add_subscription(sub_user, record)
             initialized = False
             try:

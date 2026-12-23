@@ -685,4 +685,245 @@ def test_all_config_sections_and_fields_have_chinese_labels():
             desc = str(field_meta.get("description") or "")
             assert label and any("\u4e00" <= ch <= "\u9fff" for ch in label), (sec_name, field_name, label)
             assert desc and any("\u4e00" <= ch <= "\u9fff" for ch in desc), (sec_name, field_name, desc)
-    assert total_fields == 28
+    assert total_fields == 29
+
+
+async def test_page_test_preserves_cursor_without_mentions(plugin):
+    p, host = plugin
+    sub = await subscribe(p, options="at_all")
+    before = sub.to_dict()
+    p.client.get_latest_dynamics.return_value = {"items": [dynamic()]}
+    result = await p.page_test("group-stream", "42")
+    assert "测试" in result["message"]
+    assert sub.to_dict() == before
+    assert all(segment["type"] != "at" for segment in host.sent[-1][1]["segments"])
+
+
+async def test_name_cache_changes_only_when_needed(plugin):
+    p, _ = plugin
+    sub = await subscribe(p)
+    assert sub.up_name == "测试UP"
+    assert not await p.store.update_up_name("group-stream", 42, "测试UP")
+    assert not await p.store.update_up_name("group-stream", 42, "")
+    await p.engine.check("group-stream", 42, None, {"uname": "新昵称", "live_status": 0})
+    assert sub.up_name == "新昵称"
+    assert DataManager(Path(p.store.path).parent).get_subscription("group-stream", 42).up_name == "新昵称"
+    assert (await p.page_state())["subscriptions"][0]["up_name"] == "新昵称"
+
+
+@pytest.mark.parametrize("option,external_success,skip", [("at_all", True, True), ("at_all", False, True), ("at_sub", True, True), ("at_sub", False, False)])
+async def test_forward_retry_mentions_protection(plugin, option, external_success, skip):
+    p, host = plugin
+    p.config.push.forward = True
+    await subscribe(p, options=option)
+    original = host.rpc
+
+    async def failing(method, plugin_id="", payload=None, **kwargs):
+        result = await original(method, plugin_id=plugin_id, payload=payload, **kwargs)
+        if payload["capability"] == "send.forward" or (payload["capability"] == "send.hybrid" and not external_success):
+            return {"success": False, "sent": False}
+        return result
+
+    p._ctx._rpc_call = failing
+    await p.engine.check("group-stream", 42, {"items": [dynamic()]}, None)
+    record = next(iter(p.engine.pending().values()))
+    assert record["skip_mentions"] is skip
+    p._ctx._rpc_call = original
+    host.sent.clear()
+    await p.engine.process_due_retries(now=record["next_retry_at"])
+    assert [name for name, _ in host.sent] == (["send.forward"] if skip else ["send.hybrid", "send.forward"])
+    assert not p.engine.pending()
+
+
+async def test_retry_persists_mentions_after_later_forward_failure(plugin):
+    p, host = plugin
+    p.config.push.forward = True
+    await subscribe(p, options="at_sub")
+    host.confirmed = False
+    await p.engine.check("group-stream", 42, {"items": [dynamic()]}, None)
+    task = next(iter(p.engine.pending().values()))
+    assert not task["skip_mentions"]
+    original = host.rpc
+
+    async def forward_fails(method, plugin_id="", payload=None, **kwargs):
+        result = await original(method, plugin_id=plugin_id, payload=payload, **kwargs)
+        return {"success": False, "sent": False} if payload["capability"] == "send.forward" else result
+
+    host.confirmed = True
+    p._ctx._rpc_call = forward_fails
+    await p.engine.process_due_retries(now=task["next_retry_at"])
+    current = next(iter(p.engine.pending().values()))
+    assert current["skip_mentions"]
+    assert DataManager(Path(p.store.path).parent).data["pending_deliveries"][current["id"]]["skip_mentions"]
+
+
+async def test_hot_update_keeps_workers_clients_and_caches(plugin):
+    p, _ = plugin
+    original_engine, original_client = p.engine, p.client
+    p.engine.due[42] = 123
+    p.engine.summary_cache["sample"] = "cached"
+    worker = p.spawn(asyncio.sleep(100))
+    updated = p.config.model_dump()
+    updated["push"].update(retry_interval_secs=33, renderer_template="simple", recent_dynamic_cache=99)
+    updated["bili"].update(proxy="http://localhost:1234", sessdata="configured")
+    updated["access"]["admin_users"] = ["2"]
+    p.set_plugin_config(updated)
+    await p.on_config_update("self", updated, "2")
+    assert p.engine is original_engine and p.client is original_client
+    assert not worker.done() and p.engine.due == {42: 123}
+    assert p.engine.summary_cache["sample"] == "cached"
+    assert p.renderer.style == "simple" and p.store.recent_dynamic_cache == 99
+    assert p.client.credential.sessdata == "configured" and p.client.proxy == "http://localhost:1234"
+    assert p.config.push.retry_interval_secs == 33 and p.config.access.admin_users == ["2"]
+    p.client.proxy = ""
+    p.client._apply_proxy()
+
+
+async def test_hot_update_only_toggle_restarts(plugin):
+    p, _ = plugin
+    p.on_load, p.on_unload = AsyncMock(), AsyncMock()
+    updated = p.config.model_dump()
+    updated["plugin"]["enabled"] = False
+    await p.on_config_update("self", updated, "2")
+    p.on_unload.assert_awaited_once()
+    p.on_load.assert_not_awaited()
+    updated["plugin"]["enabled"] = True
+    await p.on_config_update("self", updated, "3")
+    p.on_load.assert_awaited_once()
+
+
+async def test_auth_alert_deduplicates_and_login_resets(plugin, monkeypatch):
+    from maibot_plugin_bilibili.core.credential_lifecycle import CredentialRefreshResult, CredentialRefreshStatus
+    p, host = plugin
+    p.config.access.admin_users = ["1", "1", "2"]
+    p.credentials.refresh_if_required = AsyncMock(return_value=CredentialRefreshResult(CredentialRefreshStatus.RELOGIN_REQUIRED))
+
+    async def stop_sleep(*args):
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as context:
+        context.setattr("maibot_plugin_bilibili.plugin.asyncio.sleep", stop_sleep)
+        for _ in range(2):
+            with pytest.raises(asyncio.CancelledError):
+                await p.credential_loop()
+        assert len(host.sent) == 2
+        p.credentials.refresh_if_required.return_value = CredentialRefreshResult(CredentialRefreshStatus.REFRESHED)
+        with pytest.raises(asyncio.CancelledError):
+            await p.credential_loop()
+        assert not p._auth_notified
+        p.credentials.refresh_if_required.return_value = CredentialRefreshResult(CredentialRefreshStatus.RELOGIN_REQUIRED)
+        p.config.bili.notify_admin_on_auth_or_risk = False
+        with pytest.raises(asyncio.CancelledError):
+            await p.credential_loop()
+        assert len(host.sent) == 2
+
+
+async def test_risk_notification_cooldown_and_backoff(plugin, monkeypatch):
+    p, host = plugin
+    for _ in range(3):
+        p.client.record_request_error(RuntimeError("HTTP 412"))
+    await p.engine.notify_risk()
+    await p.engine.notify_risk()
+    assert len(host.sent) == 1
+    p.engine._risk_notified_at -= 21601
+    await p.engine.notify_risk()
+    assert len(host.sent) == 2
+    monkeypatch.setattr("maibot_plugin_bilibili.services.engine.random.uniform", lambda start, end: end)
+    delays = [p.engine.poll_delay(42, False) for _ in range(10)]
+    assert delays[0] == 360 and delays[-1] == 3600
+    assert sorted(delays) == delays
+    assert p.engine.poll_delay(42, True) == 300 and 42 not in p.engine._poll_backoff
+    p.client.mark_request_success()
+    assert not p.client.risk_count and not p.client.last_error_signal
+
+
+@pytest.mark.parametrize("integer_keys", [True, False])
+async def test_live_batches_share_results_and_skip_filtered_uids(plugin, integer_keys, monkeypatch):
+    p, _ = plugin
+    for uid in range(1, 54):
+        await p.store.add_subscription("group-stream", SubscriptionRecord(uid=uid, filter_types=["live"] if uid == 1 else []))
+    p.client.credential = SimpleNamespace()
+    original_sleep = asyncio.sleep
+    import time
+    clock = {"offset": 0.0}
+    async def fast_sleep(delay):
+        clock["offset"] += delay
+        await original_sleep(0)
+    monkeypatch.setattr("maibot_plugin_bilibili.services.engine.asyncio.sleep", fast_sleep)
+    monkeypatch.setattr("maibot_plugin_bilibili.services.engine.time", SimpleNamespace(monotonic=lambda: time.monotonic() + clock["offset"], time=time.time))
+    p.client.get_live_info_by_uids = AsyncMock(side_effect=lambda uids: {(uid if integer_keys else str(uid)): {"uname": str(uid)} for uid in uids})
+    checked = []
+    done = asyncio.Event()
+
+    async def check(stream_id, uid, dyn, live):
+        checked.append(uid)
+        assert live == (None if uid == 1 else {"uname": str(uid)})
+        if len(checked) == 53:
+            done.set()
+
+    p.engine.check = check
+    task = p.spawn(p.engine.start())
+    await asyncio.wait_for(done.wait(), 3)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    batches = [call.args[0] for call in p.client.get_live_info_by_uids.await_args_list]
+    assert len(batches) == 2 and all(len(batch) <= 50 for batch in batches)
+    assert {uid for batch in batches for uid in batch} == set(range(2, 54))
+
+
+@pytest.mark.parametrize("outcome", ["success", "timeout", "error"])
+async def test_page_qr_login_states_and_no_secrets(plugin, monkeypatch, tmp_path, outcome):
+    p, _ = plugin
+    qr = tmp_path / "qr.png"
+    qr.write_bytes(b"png")
+    secret = {"sessdata": "TOP-SECRET", "bili_jct": "csrf", "dedeuserid": "1"}
+    poll = AsyncMock(return_value=SimpleNamespace(is_done=outcome == "success", is_timeout=outcome == "timeout", credential=secret))
+    if outcome == "error":
+        poll.side_effect = RuntimeError("TOP-SECRET")
+    fake = SimpleNamespace(generate_qrcode=AsyncMock(return_value=SimpleNamespace(image_path=str(qr))), poll=poll)
+    monkeypatch.setattr("maibot_plugin_bilibili.plugin.BiliQrLoginClient", lambda **kwargs: fake)
+    p._auth_notified.add("1")
+    result = await p.page_login_start()
+    assert result["image"] == "data:image/png;base64,cG5n" and not qr.exists()
+    await p.login_task
+    status = await p.page_login_status()
+    assert status["status"] == outcome
+    assert "TOP-SECRET" not in json.dumps([result, status, await p.page_state()])
+    if outcome == "success":
+        assert p.store.get_credential() == secret and not p._auth_notified
+    p.client.logout = AsyncMock(return_value=True)
+    assert (await p.page_logout())["status"] == "idle"
+    assert p.store.get_credential() is None
+
+
+async def test_page_login_busy_and_logout_cancels(plugin):
+    p, _ = plugin
+    p.login_task = p.spawn(asyncio.sleep(100))
+    with pytest.raises(ValueError, match="已有扫码"):
+        await p.page_login_start()
+    p.client.logout = AsyncMock(return_value=False)
+    await p.page_logout()
+    assert p.login_task.cancelled()
+
+
+async def test_cached_profile_used_when_subscription_created_or_edited(plugin):
+    p, _ = plugin
+    p.client.user_names[42] = "资料昵称"
+    p.client.get_latest_dynamics.return_value = None
+    sub = await subscribe(p)
+    assert sub.up_name == "资料昵称"
+    p.client.user_names[42] = "修改昵称"
+    await subscribe(p)
+    assert sub.up_name == "修改昵称"
+
+
+async def test_bangumi_token_hot_update_preserves_engine(plugin):
+    p, _ = plugin
+    engine, bili_tool = p.engine, p.tools["bili_search_hot_videos"]
+    old_tool = p.tools["get_bgm_daily_schedule"]
+    updated = p.config.model_dump()
+    updated["bili"]["bangumi_token"] = "test-token"
+    p.set_plugin_config(updated)
+    await p.on_config_update("self", updated, "2")
+    assert p.engine is engine and p.tools["bili_search_hot_videos"] is bili_tool
+    assert p.tools["get_bgm_daily_schedule"] is not old_tool

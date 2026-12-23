@@ -200,6 +200,7 @@ class SubscriptionRecord:
     last_live_start_ts: int = 0
     at_all: bool = False
     at_sub_users: List[str] = field(default_factory=list)
+    up_name: str = ""
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "SubscriptionRecord":
@@ -208,6 +209,7 @@ class SubscriptionRecord:
             raise ValueError(f"invalid uid: {raw.get('uid')}")
         return cls(
             uid=uid,
+            up_name=str(raw.get("up_name", "") or ""),
             last=str(raw.get("last", "") or ""),
             is_live=_to_bool(raw.get("is_live", False)),
             filter_types=_to_str_list(raw.get("filter_types")),
@@ -222,6 +224,7 @@ class SubscriptionRecord:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "uid": self.uid,
+            "up_name": self.up_name,
             "last": self.last,
             "is_live": self.is_live,
             "filter_types": list(self.filter_types),

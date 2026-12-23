@@ -118,7 +118,8 @@ def _first_query_value(query: dict[str, list[str]], key: str) -> str:
 
 
 def _create_qrcode_image(url: str) -> str:
-    path = os.path.join(tempfile.gettempdir(), "qrcode.png")
+    descriptor, path = tempfile.mkstemp(prefix="bilibili-login-", suffix=".png")
+    os.close(descriptor)
     qr = qrcode.QRCode(
         version=1,
         error_correction=qrcode.constants.ERROR_CORRECT_L,

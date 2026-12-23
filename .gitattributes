@@ -1,3 +1,4 @@
 # Preserve source bytes so CONTENTS.sha256 also verifies on Windows and Linux.
 # This disables newline conversion; text files remain diffable.
 * -text
+* whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

@@ -1,4 +1,4 @@
-# SDK 会生成 config.toml；此文件只是示例，不会被插件自动读取。
+# 插件 1.4.0：SDK 会生成 config.toml；此文件只是示例，不会被插件自动读取。
 [plugin]
 enabled = true
 config_version = "1.0.0"
@@ -12,6 +12,7 @@ allow_member_subscribe = false
 sessdata = ""
 proxy = ""
 bangumi_token = ""
+notify_admin_on_auth_or_risk = true # 登录失效或连续风控时私聊管理员
 
 [push]
 interval_secs = 300

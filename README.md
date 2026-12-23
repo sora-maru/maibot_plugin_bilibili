@@ -2,7 +2,7 @@
 
 给 MaiBot 用的哔哩哔哩（B站）插件，移植自 [Soulter/astrbot_plugin_bilibili](https://github.com/Soulter/astrbot_plugin_bilibili)，已针对 MaiBot 和 SnowLuma 适配。
 
-当前版本：**1.3.0**｜插件 ID：`github.sora-maru.bilibili`｜支持 **MaiBot 1.4.4–1.5.x**、**SDK 2.23.0–2.24.0+**、**SnowLuma 适配器 1.3.1+**（已核对 1.3.3，Python ≥ 3.12）。
+当前版本：**1.4.0**｜插件 ID：`github.sora-maru.bilibili`｜支持 **MaiBot 1.4.4–1.5.x**、**SDK 2.23.0–2.24.0+**、**SnowLuma 适配器 1.3.1+**（Python ≥ 3.12）。
 
 ## 它能做什么
 
@@ -10,6 +10,9 @@
 - **发链接自动解析**：群里发 BV 号、B站视频链接、b23.tv 短链或 B站小程序卡片时，自动回复视频标题、UP 主和播放点赞数据。
 - **精美图片卡片**：内置三套卡片模板，可自定义头像；图片渲染不可用时自动退回文字加原图。
 - **失败自动重试不卡消息**：某条推送失败不会堵塞后面的新动态，后台默认每 **1 分钟**自动重试一次，最多重试 **3 次**；3 次都失败会自动私聊提醒管理员（均可在配置页修改）。
+- **登录与风控保护**：412、-352 等连续风控会指数退避并私聊管理员；扫码凭据使用 AES-256-GCM 加密保存，旧版明文会自动迁移。
+- **更高效的轮询**：直播状态按最多 50 个 UID 批量查询；订阅会缓存并展示 UP 主昵称，支持搜索、聊天筛选和一键测试推送。
+- **网页扫码登录**：WebUI 可直接生成二维码、轮询登录状态并安全退出，无需在群聊中操作。
 - **网页管理 + AI 能力**：自带 WebUI 订阅管理页；可选开启 AI 动态摘要，并提供 B站热门视频、UP 主动态、番剧查询等工具。
 
 ## 三步快速上手
@@ -29,7 +32,7 @@ https://github.com/sora-maru/maibot_plugin_bilibili
 ### 2. 设置管理员并登录 B站
 
 1. 在 MaiBot 插件配置页面的 **「权限管理 → 插件管理员」** 中，填入你的 QQ 号（可填多个）。
-2. 用管理员账号**私聊**机器人发送 `/bili_login`，用手机 B站 App 扫码登录。
+2. 在 WebUI「B站账号登录」中扫码，或用管理员账号**私聊**机器人发送 `/bili_login`。
    - 也可以在 **「账号与网络 → 哔哩哔哩登录凭据」** 中手动填 `SESSDATA`（如果两者都有，优先使用扫码登录的凭据）。
 
 ### 3. 添加订阅
@@ -138,7 +141,8 @@ https://github.com/sora-maru/maibot_plugin_bilibili
 <details>
 <summary>升级、数据位置与旧版问题排查</summary>
 
-- **数据保存在哪**：订阅列表、登录凭据和重试队列保存在 `data/plugins/github.sora-maru.bilibili/subscriptions.json`，自定义头像在同一目录的 `custom_logo.png`。更新插件时先停用插件、覆盖插件目录并保留 `config.toml` 和数据目录即可。
+- **数据保存在哪**：订阅列表和重试队列保存在 `data/plugins/github.sora-maru.bilibili/subscriptions.json`，自定义头像在同一目录的 `custom_logo.png`。更新插件时先停用插件、覆盖插件目录并保留 `config.toml` 和数据目录即可。
+- 登录凭据单独保存在同目录的 `credential.bin` 与 `credential.key`，请像保护 `subscriptions.json` 一样备份并限制目录权限；可用环境变量 `BILI_MASTER_KEY` 指定 base64 编码的 32 字节密钥。
 - **从极早期的 1.0.0 / 1.0.1 升级**：当时插件 ID 曾变更过，若要保留旧订阅，把旧目录 `data/plugins/veeotech.bilibili/` 下的 `subscriptions.json` 和 `custom_logo.png` 复制到新目录 `data/plugins/github.sora-maru.bilibili/` 后重启即可。
 - **旧版提示 Pillow 冲突**：1.0.4 及以上版本已改为 `Pillow>=11`，直接升级到最新版即可，无需降级宿主 Pillow。
 - **卡片渲染失败**：图片卡片依赖 MaiBot 的浏览器渲染服务（`render.html2png`）；如果宿主未启用浏览器渲染，插件会自动改发文字 + 原图，不影响正常推送。
@@ -148,7 +152,7 @@ https://github.com/sora-maru/maibot_plugin_bilibili
 <details>
 <summary>验证说明与开源许可证（AGPL-3.0-only）</summary>
 
-- **验证范围**：本地已完成 58 项自动化单元测试（分别覆盖 SDK 2.24.0 与 2.23.0）、MaiBot 1.5.0 / 1.4.7 清单与 WebUI Schema 校验、Runner 组件注册、PluginLoader 隔离加载及浏览器界面检查（详见 [VALIDATION.md](VALIDATION.md)）；真实环境中的 B站风控、QQ 适配器投递及实际账号联调仍以安装后实测为准。更新历史见 [CHANGELOG.md](CHANGELOG.md)。
+- **验证范围**：双 SDK 全量测试、MaiBot 1.5.0 原始清单与 WebUI Schema、Runner 注册、PluginLoader 隔离加载，以及 Edge 桌面/手机沙箱交互（详见 [VALIDATION.md](VALIDATION.md)）。真实账号、QQ 投递与风控仍需安装后实测。更新历史见 [CHANGELOG.md](CHANGELOG.md)。
 - **许可证**：本项目采用 **GNU Affero General Public License v3.0 only（AGPL-3.0-only）**，全文见 [LICENSE](LICENSE)，上游及第三方署名见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 </details>
