@@ -103,6 +103,88 @@ def test_registration_and_schema():
     assert "astrbot" not in __import__("sys").modules
 
 
+async def test_risk_counter_survives_non_risk_error(plugin):
+    p, _ = plugin
+    p.client.record_request_error(RuntimeError("HTTP 412"))
+    assert p.client.risk_count == 1
+    assert not p.client.record_request_error(TimeoutError("network timeout"))
+    assert p.client.risk_count == 1 and not p.client.last_error_signal
+
+
+async def test_b23_shortlink_uses_proxy(plugin, monkeypatch):
+    p, _ = plugin
+    p.client.proxy = "http://proxy.invalid:8080"
+    captured = {}
+
+    class Response:
+        status = 302
+        headers = {"Location": "https://www.bilibili.com/video/BV1xx411c7mD?from=b23"}
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+
+    class Session:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        def get(self, **kwargs):
+            captured.update(kwargs)
+            return Response()
+
+    monkeypatch.setattr("maibot_plugin_bilibili.bili_client.aiohttp.ClientSession", lambda: Session())
+    p.client.risk_count = 2
+    assert await p.client.b23_to_bv("https://b23.tv/test") == "https://www.bilibili.com/video/BV1xx411c7mD"
+    assert captured["proxy"] == p.client.proxy and p.client.risk_count == 2
+
+
+async def test_b23_shortlink_uses_proxy_without_touching_risk(plugin, monkeypatch):
+    p, _ = plugin
+    p.client.proxy = "http://proxy.invalid:8080"
+    captured = {}
+
+    class Response:
+        status = 302
+        headers = {"Location": "https://www.bilibili.com/video/BV1xx411c7mD?from=b23"}
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+
+    class Session:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        def get(self, **kwargs):
+            captured.update(kwargs)
+            return Response()
+
+    monkeypatch.setattr("maibot_plugin_bilibili.bili_client.aiohttp.ClientSession", lambda: Session())
+    p.client.risk_count = 2
+    assert await p.client.b23_to_bv("https://b23.tv/test") == "https://www.bilibili.com/video/BV1xx411c7mD"
+    assert captured["proxy"] == p.client.proxy and p.client.risk_count == 2
+
+
+async def test_data_manager_mutations_hold_write_lock(tmp_path):
+    manager = DataManager(tmp_path)
+    await manager.add_subscription("group-stream", SubscriptionRecord(uid=42))
+    observed = []
+    original_save = manager.save
+
+    async def save():
+        observed.append(manager._write_lock.locked())
+        await original_save()
+
+    manager.save = save
+    await manager.set_last_success_sub_notify_ts(123)
+    await manager.update_last_dynamic_id("group-stream", 42, "99")
+    await manager.update_live_status("group-stream", 42, True)
+    assert observed[-3:] == [True, True, True]
+    assert not list(Path(manager.path).parent.glob(".astrbot-plugin-*"))
+
+
 async def test_subscription_baseline_does_not_push_history(plugin):
     p, host = plugin
     await subscribe(p)
@@ -601,6 +683,52 @@ async def test_groups_are_isolated(plugin):
     assert len(host.sent) == 1 and host.sent[0][1]["stream_id"] == "private-stream"
 
 
+def test_forward_with_empty_rich_text_nodes_does_not_stop_the_feed(plugin):
+    p, _ = plugin
+    forwarded = dynamic("102", kind="DYNAMIC_TYPE_FORWARD")
+    forwarded["orig"] = dynamic("99", "转发原文")
+    forwarded["modules"]["module_dynamic"] = {"desc": None}
+    sub = SubscriptionRecord(uid=42, filter_types=["forward_lottery", "lottery"])
+    results = p.parser._parse_and_filter_dynamics({"items": [forwarded, dynamic()]}, sub)
+
+    assert [result.dyn_id for result in results] == ["102", "101"]
+    assert all(result.has_payload() for result in results)
+    assert results[0].payload.forward.summary == "转发原文"
+    assert results[0].payload.url == "https://t.bilibili.com/102"
+
+
+@pytest.mark.parametrize("major", [None, {}, {"opus": None}, {"opus": {"summary": None, "pics": None}}])
+def test_word_without_opus_summary_falls_back_to_desc(plugin, major):
+    p, _ = plugin
+    item = dynamic()
+    item["modules"]["module_dynamic"] = {"major": major, "desc": {"text": "你好 <动态>"}}
+    sub = SubscriptionRecord(uid=42)
+    result, = p.parser._parse_and_filter_dynamics({"items": [item]}, sub)
+
+    assert result.has_payload()
+    assert result.payload.summary == "你好 <动态>"
+    assert result.payload.text == "你好 &lt;动态&gt;"
+    assert result.payload.url == "https://t.bilibili.com/101" and result.payload.qrcode
+    sub.filter_regex = ["你好"]
+    filtered, = p.parser._parse_and_filter_dynamics({"items": [item]}, sub)
+    assert not filtered.has_payload()
+
+
+@pytest.mark.parametrize("kind", ["DYNAMIC_TYPE_WORD", "DYNAMIC_TYPE_DRAW", "DYNAMIC_TYPE_ARTICLE", "DYNAMIC_TYPE_AV", "DYNAMIC_TYPE_FORWARD"])
+@pytest.mark.parametrize("modules", [None, {}, {"module_dynamic": None}, {"module_dynamic": {"desc": None, "major": None}},
+                                     {"module_dynamic": {"desc": None, "major": {"opus": {"summary": None}, "archive": None}}}])
+def test_missing_dynamic_fields_leave_a_valid_payload(plugin, kind, modules):
+    p, _ = plugin
+    item = {"id_str": "101", "type": kind, "orig": None}
+    if modules is not None:
+        item["modules"] = modules
+    result, = p.parser._parse_and_filter_dynamics({"items": [item]}, SubscriptionRecord(uid=42))
+    assert result.has_payload()
+    assert result.payload.url == "https://t.bilibili.com/101"
+    assert result.payload.image_urls == []
+    assert p.renderer.build_render_data({**item, "modules": modules}, is_forward=True).url == ""
+
+
 async def test_polling_shares_uid_requests_between_chats(plugin):
     p, _ = plugin
     await subscribe(p, "group-stream")
@@ -611,7 +739,7 @@ async def test_polling_shares_uid_requests_between_chats(plugin):
     done = asyncio.Event()
     checked = []
 
-    async def check(stream_id, uid, dyn, live):
+    async def check(stream_id, uid, dyn, live, *, render_cache):
         checked.append(stream_id)
         if len(checked) == 2:
             done.set()
@@ -624,6 +752,86 @@ async def test_polling_shares_uid_requests_between_chats(plugin):
     assert set(checked) == {"group-stream", "private-stream"}
     p.client.get_latest_dynamics.assert_awaited_once_with(42)
     p.client.get_live_info_by_uids.assert_awaited_once_with([42])
+
+
+@pytest.mark.parametrize("long_card", [False, True])
+@pytest.mark.parametrize("live_status", [0, 1])
+async def test_poll_reuses_dynamic_and_live_cards_until_all_targets_finish(plugin, tmp_path, long_card, live_status, monkeypatch):
+    from PIL import Image
+
+    p, _ = plugin
+    p.config.push.render_as_image = True
+    for stream in ("group-stream", "private-stream"):
+        await subscribe(p, stream)
+        await p.store.update_live_status(stream, 42, not live_status, live_start_ts=1000 if not live_status else 0)
+    p.client.credential = SimpleNamespace()
+    p.client.get_latest_dynamics.return_value = {"items": [dynamic(), dynamic("100")]}
+    p.client.get_live_info_by_uids.return_value = {42: {"live_status": live_status, "room_id": 99, "live_time": 1000, "title": "直播标题"}}
+    cards = {}
+    sent = []
+
+    async def render(payload):
+        path = tmp_path / f"{len(cards)}.png"
+        Image.new("RGB", (2, 25001 if long_card else 2), "red").save(path)
+        cards[payload.url] = path
+        return str(path)
+
+    async def send(stream_id, segments, **kwargs):
+        assert not long_card
+        assert segments and segments[0]["type"] == "image"
+        sent.append(stream_id)
+
+    async def send_file(stream_id, path, name):
+        assert long_card and Path(path).is_file()
+        sent.append(stream_id)
+
+    async def stop_after_round(delay):
+        raise asyncio.CancelledError
+
+    p.renderer.render_dynamic = AsyncMock(side_effect=render)
+    p.transport.send = send
+    p.transport.send_file = send_file
+    monkeypatch.setattr("maibot_plugin_bilibili.services.engine.asyncio.sleep", stop_after_round)
+    with pytest.raises(asyncio.CancelledError):
+        await p.engine.start()
+
+    assert p.renderer.render_dynamic.await_count == 2
+    assert set(cards) == {"https://www.bilibili.com/opus/101", "https://live.bilibili.com/99"}
+    assert sent == [stream for stream in ("group-stream", "private-stream") for _ in cards]
+    assert not list(tmp_path.glob("*.png"))
+
+
+@pytest.mark.parametrize("operation", ["single", "page_test", "receive", "retry"])
+async def test_standalone_sends_clean_up_their_card(plugin, tmp_path, operation):
+    from PIL import Image
+
+    p, host = plugin
+    await subscribe(p)
+    p.config.push.render_as_image = True
+    path = tmp_path / "standalone.png"
+
+    async def render(payload):
+        assert not path.exists()
+        Image.new("RGB", (2, 2), "blue").save(path)
+        return str(path)
+
+    p.renderer.render_dynamic = AsyncMock(side_effect=render)
+    if operation == "page_test":
+        await p.page_test("group-stream", "42")
+    elif operation == "receive":
+        p.client.get_video_info = AsyncMock(return_value={"info": {"title": "测试视频"}})
+        await p.receive(message("BV1xx411c7mD"))
+    else:
+        host.confirmed = operation != "retry"
+        await p.engine.check("group-stream", 42, {"items": [dynamic()]}, None)
+        assert not path.exists()
+        if operation == "retry":
+            record, = p.engine.pending().values()
+            host.confirmed = True
+            assert await p.engine.process_due_retries(now=record["next_retry_at"]) == 1
+            assert not p.engine.pending()
+    assert p.renderer.render_dynamic.await_count == (2 if operation == "retry" else 1)
+    assert not path.exists() and host.sent
 
 
 async def test_post_delivery_errors_still_counts_as_sent(plugin):
@@ -822,6 +1030,7 @@ async def test_risk_notification_cooldown_and_backoff(plugin, monkeypatch):
     p, host = plugin
     for _ in range(3):
         p.client.record_request_error(RuntimeError("HTTP 412"))
+        await p.engine._record_poll_result(False)
     await p.engine.notify_risk()
     await p.engine.notify_risk()
     assert len(host.sent) == 1
@@ -855,7 +1064,7 @@ async def test_live_batches_share_results_and_skip_filtered_uids(plugin, integer
     checked = []
     done = asyncio.Event()
 
-    async def check(stream_id, uid, dyn, live):
+    async def check(stream_id, uid, dyn, live, *, render_cache):
         checked.append(uid)
         assert live == (None if uid == 1 else {"uname": str(uid)})
         if len(checked) == 53:

@@ -1,6 +1,6 @@
 [project]
 name = "maibot-plugin-bilibili"
-version = "1.4.0"
+version = "1.4.1"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 description = "Bilibili subscriptions for MaiBot 1.4/1.5 and SnowLuma"

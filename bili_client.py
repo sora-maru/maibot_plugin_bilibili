@@ -195,6 +195,9 @@ class BiliClient:
             if isinstance(result, dict) and result.get("code") in {412, -352, -412, -101}:
                 self.record_request_error(RuntimeError(str(result["code"])))
                 return None
+            if not isinstance(result, dict):
+                self.last_error_signal = ""
+                return None
             self.mark_request_success()
             return result
         except Exception as e:
@@ -217,7 +220,6 @@ class BiliClient:
             return None
 
     async def get_live_info_by_uids(self, uids: list[int]) -> Optional[Dict[str, Any]]:
-        self._apply_proxy()
         API_CONFIG = {
             "url": "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids",
             "method": "GET",
@@ -227,6 +229,7 @@ class BiliClient:
         }
         params: Dict[str, list[int]] = {"uids[]": uids}
         try:
+            self._apply_proxy()
             resp = await Api(**API_CONFIG, no_csrf=True).update_params(**params).result
         except Exception as exc:
             self.record_request_error(exc)
@@ -235,6 +238,7 @@ class BiliClient:
             self.record_request_error(RuntimeError(str(resp["code"])))
             return None
         if not isinstance(resp, dict):
+            self.last_error_signal = ""
             return None
         self.mark_request_success()
         return resp
@@ -255,7 +259,6 @@ class BiliClient:
     def record_request_error(self, exc: Exception) -> bool:
         signal = self._risk_signal(exc)
         if not signal:
-            self.risk_count = 0
             self.last_error_signal = ""
             return False
         self.last_error_signal = signal
@@ -299,7 +302,8 @@ class BiliClient:
         async with aiohttp.ClientSession() as session:
             try:
                 async with session.get(
-                    url=url, headers=headers, allow_redirects=False, timeout=10
+                    url=url, headers=headers, allow_redirects=False, timeout=10,
+                    proxy=self.proxy or None,
                 ) as response:
                     if 300 <= response.status < 400:
                         location_url: str | None = response.headers.get("Location")
@@ -307,6 +311,5 @@ class BiliClient:
                             base_url: str = location_url.split("?", 1)[0]
                             return base_url
             except Exception as e:
-                self.record_request_error(e)
                 logger.error("解析短链接失败: %s", type(e).__name__)
                 return url

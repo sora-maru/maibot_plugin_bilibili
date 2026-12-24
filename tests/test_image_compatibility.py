@@ -1,6 +1,7 @@
 """Image behavior used by the plugin, including Pillow 13 PNG mode handling."""
 import base64
 import io
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -8,6 +9,20 @@ from PIL import Image
 from maibot_plugin_bilibili.core.utils import create_qrcode, is_height_valid
 from maibot_plugin_bilibili.services.logo_service import LogoService
 from maibot_plugin_bilibili.services.renderer import Renderer
+
+
+@pytest.mark.parametrize(("name", "size", "max_bytes"), [
+    ("banner.png", (1050, 242), 180_000),
+    ("Astrbot.png", (256, 256), 80_000),
+])
+def test_bundled_png_is_valid_and_optimized(name, size, max_bytes):
+    path = Path(__file__).resolve().parents[1] / "assets" / name
+    assert path.stat().st_size <= max_bytes
+    with Image.open(path) as image:
+        assert image.format == "PNG" and image.size == size
+        image.verify()
+    with Image.open(path) as image:
+        assert image.convert("RGBA").getbbox()
 
 
 @pytest.mark.parametrize("mode", ["RGB", "RGBA", "P", "I;16"])

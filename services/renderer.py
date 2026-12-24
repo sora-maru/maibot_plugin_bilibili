@@ -112,7 +112,8 @@ class Renderer:
 
     @staticmethod
     def _build_base_payload(item: Dict[str, Any]) -> RenderPayload:
-        author_module = item.get("modules", {}).get("module_author") or {}
+        modules = item.get("modules") if isinstance(item.get("modules"), dict) else {}
+        author_module = modules.get("module_author") if isinstance(modules.get("module_author"), dict) else {}
         return RenderPayload(
             banner=image_to_base64(BANNER_PATH),
             name=str(author_module.get("name") or ""),
@@ -124,52 +125,47 @@ class Renderer:
     def _fill_video_payload(
         self, payload: RenderPayload, item: Dict[str, Any], is_forward: bool
     ) -> RenderPayload:
-        archive = item["modules"]["module_dynamic"]["major"]["archive"]
-        title = str(archive["title"])
-        bv = str(archive["bvid"])
-        cover_url = str(archive["cover"])
-        desc = item.get("modules", {}).get("module_dynamic", {}).get("desc")
-        topic = item.get("modules", {}).get("module_dynamic", {}).get("topic")
-        content_text = (desc or {}).get("text")
+        modules = item.get("modules") if isinstance(item.get("modules"), dict) else {}
+        module = modules.get("module_dynamic") if isinstance(modules.get("module_dynamic"), dict) else {}
+        major = module.get("major") if isinstance(module.get("major"), dict) else {}
+        archive = major.get("archive") if isinstance(major.get("archive"), dict) else {}
+        bv = str(archive.get("bvid") or "")
+        cover_url = str(archive.get("cover") or "")
+        desc = module.get("desc") or {}
 
-        payload.title = title
-        payload.image_urls = [cover_url]
-        payload.text = (
-            f"投稿了新视频<br>{parse_rich_text(desc, topic)}"
-            if content_text
-            else "投稿了新视频<br>"
-        )
-        if not is_forward:
+        payload.title = str(archive.get("title") or "")
+        payload.image_urls = [cover_url] if cover_url else []
+        payload.text = f"投稿了新视频<br>{parse_rich_text(desc, module.get('topic'))}"
+        if bv and not is_forward:
             payload.url = f"https://www.bilibili.com/video/{bv}"
-            payload.qrcode = create_qrcode(payload.url)
         return payload
 
     def _fill_opus_payload(
         self, payload: RenderPayload, item: Dict[str, Any], is_forward: bool
     ) -> RenderPayload:
-        opus = item["modules"]["module_dynamic"]["major"]["opus"]
-        summary = opus["summary"]
-        jump_url = str(opus["jump_url"])
-        topic = item["modules"]["module_dynamic"].get("topic")
+        modules = item.get("modules") if isinstance(item.get("modules"), dict) else {}
+        module = modules.get("module_dynamic") if isinstance(modules.get("module_dynamic"), dict) else {}
+        major = module.get("major") if isinstance(module.get("major"), dict) else {}
+        opus = major.get("opus") if isinstance(major.get("opus"), dict) else {}
+        summary = opus.get("summary") if isinstance(opus.get("summary"), dict) else module.get("desc")
+        summary = summary if isinstance(summary, dict) else {}
+        jump_url = str(opus.get("jump_url") or "")
 
         payload.summary = str(summary.get("text") or "")
-        payload.text = parse_rich_text(summary, topic)
+        payload.text = parse_rich_text(summary, module.get("topic"))
         payload.title = str(opus.get("title") or "")
-        payload.image_urls = [str(pic["url"]) for pic in opus.get("pics", [])[:9]]
+        payload.image_urls = [str(pic["url"]) for pic in (opus.get("pics") or [])[:9] if isinstance(pic, dict) and pic.get("url")]
         if not is_forward:
             payload.url = f"https:{jump_url}" if jump_url.startswith("//") else jump_url
-            payload.qrcode = create_qrcode(payload.url)
         return payload
 
     @staticmethod
     def _fill_forward_payload(
         payload: RenderPayload, item: Dict[str, Any]
     ) -> RenderPayload:
-        desc = item.get("modules", {}).get("module_dynamic", {}).get("desc")
-        topic = item.get("modules", {}).get("module_dynamic", {}).get("topic")
-        content_text = (desc or {}).get("text")
-        if content_text:
-            payload.text = parse_rich_text(desc, topic)
+        modules = item.get("modules") if isinstance(item.get("modules"), dict) else {}
+        module = modules.get("module_dynamic") if isinstance(modules.get("module_dynamic"), dict) else {}
+        payload.text = parse_rich_text(module.get("desc"), module.get("topic"))
         return payload
 
     def build_render_data(
@@ -182,13 +178,18 @@ class Renderer:
         payload = self._build_base_payload(item)
         item_type = item.get("type")
         if item_type == "DYNAMIC_TYPE_AV":
-            return self._fill_video_payload(payload, item, is_forward)
-        if item_type in (
+            self._fill_video_payload(payload, item, is_forward)
+        elif item_type in (
             "DYNAMIC_TYPE_DRAW",
             "DYNAMIC_TYPE_WORD",
             "DYNAMIC_TYPE_ARTICLE",
         ):
-            return self._fill_opus_payload(payload, item, is_forward)
-        if item_type == "DYNAMIC_TYPE_FORWARD":
-            return self._fill_forward_payload(payload, item)
+            self._fill_opus_payload(payload, item, is_forward)
+        elif item_type == "DYNAMIC_TYPE_FORWARD":
+            self._fill_forward_payload(payload, item)
+        if not is_forward:
+            if not payload.url and item.get("id_str"):
+                payload.url = f"https://t.bilibili.com/{item['id_str']}"
+            if payload.url:
+                payload.qrcode = create_qrcode(payload.url)
         return payload

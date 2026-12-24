@@ -3,7 +3,6 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 from ..log import logger
 from ..core.models import DynamicParseResult, SubscriptionRecord
-from ..core.utils import create_qrcode
 SECONDS_PER_MINUTE = 60
 SECONDS_PER_HOUR = 3600
 
@@ -59,18 +58,16 @@ class DynamicParser:
     def _get_dynamic_items(self, dyn: Dict[str, Any], data: SubscriptionRecord):
         """获取动态条目列表。"""
         last = data.last
-        items = dyn["items"]
+        items = dyn.get("items") or []
         recent_ids = data.recent_ids
         known_ids = {x for x in ([last] + recent_ids) if x}
         new_items = []
 
         for item in items:
-            if "modules" not in item:
-                continue
+            modules = item.get("modules") or {}
             # 过滤置顶
             if (
-                item["modules"].get("module_tag")
-                and item["modules"]["module_tag"].get("text") == "置顶"
+                (modules.get("module_tag") or {}).get("text") == "置顶"
             ):
                 continue
 
@@ -160,7 +157,7 @@ class DynamicParser:
                 ][0].get("text")
                 == "互动抽奖"
             )
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, IndexError, AttributeError):
             is_forward_lottery = False
 
         if "forward_lottery" in filter_types and is_forward_lottery:
@@ -171,10 +168,10 @@ class DynamicParser:
             logger.info(f"转发类型在过滤列表 {filter_types} 中。")
             return DynamicParseResult.skip(dyn_id, "forward")
 
-        try:
-            content_text = item["modules"]["module_dynamic"]["desc"]["text"]
-        except (TypeError, KeyError):
-            content_text = ""
+        modules = item.get("modules") if isinstance(item.get("modules"), dict) else {}
+        module = modules.get("module_dynamic") if isinstance(modules.get("module_dynamic"), dict) else {}
+        desc = module.get("desc") if isinstance(module.get("desc"), dict) else {}
+        content_text = str(desc.get("text") or "")
 
         if "lottery" in filter_types and re.search(
             r"恭喜.*等\d+位同学中奖，已私信通知，详情请点击抽奖查看。",
@@ -190,11 +187,9 @@ class DynamicParser:
 
         render_data = self.renderer.build_render_data(item)
         render_data.uid = uid
-        render_data.url = f"https://t.bilibili.com/{dyn_id}"
-        render_data.qrcode = create_qrcode(render_data.url)
 
         render_forward = self.renderer.build_render_data(
-            item.get("orig", {}), is_forward=True
+            item.get("orig") or {}, is_forward=True
         )
         if render_forward.image_urls:
             render_forward.image_urls = [render_forward.image_urls[0]]
@@ -215,16 +210,20 @@ class DynamicParser:
             logger.info(f"图文类型在过滤列表 {filter_types} 中。")
             return DynamicParseResult.skip(dyn_id, "draw")
 
-        major = item.get("modules", {}).get("module_dynamic", {}).get("major", {})
+        modules = item.get("modules") if isinstance(item.get("modules"), dict) else {}
+        module = modules.get("module_dynamic") if isinstance(modules.get("module_dynamic"), dict) else {}
+        major = module.get("major") if isinstance(module.get("major"), dict) else {}
         if major.get("type") == "MAJOR_TYPE_BLOCKED":
             logger.info(f"图文动态 {dyn_id} 为充电专属。")
             return DynamicParseResult.skip(dyn_id, "major_blocked")
 
-        opus = major.get("opus", {})
-        summary = opus.get("summary", {})
-        summary_text = summary.get("text", "")
-        rich_nodes = summary.get("rich_text_nodes", [])
-        first_node_text = rich_nodes[0].get("text") if rich_nodes else ""
+        opus = major.get("opus") if isinstance(major.get("opus"), dict) else {}
+        summary = opus.get("summary") if isinstance(opus.get("summary"), dict) else module.get("desc")
+        summary = summary if isinstance(summary, dict) else {}
+        summary_text = str(summary.get("text") or "")
+        rich_nodes = summary.get("rich_text_nodes") or []
+        first_node = rich_nodes[0] if isinstance(rich_nodes, list) and rich_nodes else None
+        first_node_text = first_node.get("text") if isinstance(first_node, dict) else ""
 
         if first_node_text == "互动抽奖" and "lottery" in filter_types:
             logger.info(f"互动抽奖在过滤列表 {filter_types} 中。")
@@ -263,7 +262,9 @@ class DynamicParser:
             logger.info(f"文章类型在过滤列表 {filter_types} 中。")
             return DynamicParseResult.skip(dyn_id, "article")
 
-        major = item.get("modules", {}).get("module_dynamic", {}).get("major", {})
+        modules = item.get("modules") if isinstance(item.get("modules"), dict) else {}
+        module = modules.get("module_dynamic") if isinstance(modules.get("module_dynamic"), dict) else {}
+        major = module.get("major") if isinstance(module.get("major"), dict) else {}
         if major.get("type") == "MAJOR_TYPE_BLOCKED":
             logger.info(f"文章 {dyn_id} 为充电专属。")
             return DynamicParseResult.skip(dyn_id, "major_blocked")

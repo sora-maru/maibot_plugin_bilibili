@@ -21,6 +21,7 @@ ACTIONS = {
     "DYNAMIC_TYPE_FORWARD": "转发了新动态",
 }
 MAX_FAILED_RECORDS = 50
+RenderCache = dict[tuple[str, str, str | int, bool], str | None]
 
 
 class SubscriptionEngine:
@@ -221,28 +222,27 @@ class SubscriptionEngine:
                 raise ValueError("没有找到对应的重试或失败记录")
             record = pending[target_key]
             if action == "ack":
-                is_legacy = "payload" not in record
                 pending.pop(target_key, None)
                 self.store.data["pending_deliveries"] = pending
                 await self.store.save()
-                if is_legacy:
-                    await self.commit_delivery(record)
-                return {"action": "ack", "task_id": target_key}
-            # action == "retry"
-            if "payload" not in record:
+            elif "payload" not in record:
                 pending.pop(target_key, None)
                 self.store.data["pending_deliveries"] = pending
                 await self.store.save()
                 return {"action": "retry_legacy", "task_id": target_key}
-            record["status"] = "retrying"
-            record["retry_count"] = 0
-            record["max_retries"] = max(1, int(self.config.push.retry_max_attempts))
-            record["next_retry_at"] = 0
-            record["notified_admin"] = False
-            pending[target_key] = record
-            self.store.data["pending_deliveries"] = pending
-            await self.store.save()
-            return {"action": "retry", "task_id": target_key}
+            else:
+                record["status"] = "retrying"
+                record["retry_count"] = 0
+                record["max_retries"] = max(1, int(self.config.push.retry_max_attempts))
+                record["next_retry_at"] = 0
+                record["notified_admin"] = False
+                pending[target_key] = record
+                self.store.data["pending_deliveries"] = pending
+                await self.store.save()
+                return {"action": "retry", "task_id": target_key}
+        if "payload" not in record:
+            await self.commit_delivery(record)
+        return {"action": "ack", "task_id": target_key}
 
     async def commit_delivery(self, delivery: dict):
         stream_id, uid = delivery["stream_id"], int(delivery["uid"])
@@ -250,10 +250,9 @@ class SubscriptionEngine:
             if delivery.get("dyn_id"):
                 await self.store.update_last_dynamic_id(stream_id, uid, str(delivery["dyn_id"]))
         else:
-            sub = self.store.get_subscription(stream_id, uid)
-            if sub:
-                sub.last_live_start_ts = int(delivery.get("live_start", 0))
-                await self.store.update_live_status(stream_id, uid, bool(delivery["is_live"]))
+            await self.store.update_live_status(
+                stream_id, uid, bool(delivery["is_live"]), live_start_ts=int(delivery.get("live_start", 0)),
+            )
 
     async def initialize(self, stream_id: str, uid: int):
         """A failed initial request must not turn old history into new notifications later."""
@@ -299,34 +298,35 @@ class SubscriptionEngine:
                 live_uids = [item for item in batch_uids if any("live" not in (self.store.get_subscription(s, item).filter_types if self.store.get_subscription(s, item) else ["live"]) for s in targets[item])]
                 live_map = {}
                 live_failed = False
-                poll_risk = False
                 if live_uids:
                     try:
                         result = await self.client.get_live_info_by_uids(live_uids)
                         live_map = result if isinstance(result, dict) else {}
                         if len(live_uids) == 1 and "live_status" in live_map:
                             live_map = {str(live_uids[0]): live_map}
-                        live_failed = result is None
+                        live_failed = not isinstance(result, dict)
                     except Exception as exc:
                         live_failed = True
-                        if not getattr(self.client, "last_error_signal", ""):
-                            self.client.record_request_error(exc)
                         logger.warning("直播批量查询失败: %s", type(exc).__name__)
-                    poll_risk = live_failed and bool(self.client.last_error_signal)
+                    await self._record_poll_result(not live_failed)
                 for uid in batch_uids:
                     dyn = await self.client.get_latest_dynamics(uid)
-                    uid_risk = poll_risk or (dyn is None and bool(self.client.last_error_signal))
-                    self._risk_polls = self._risk_polls + 1 if uid_risk else 0
-                    await self.notify_risk()
+                    await self._record_poll_result(dyn is not None)
                     live = live_map.get(str(uid), live_map.get(uid))
-                    for stream_id in targets[uid]:
-                        try:
-                            async with self.lock:
-                                await self.check(stream_id, uid, dyn, live)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception:
-                            logger.exception("处理订阅失败 stream=%s uid=%s", stream_id, uid)
+                    render_cache: RenderCache = {}
+                    try:
+                        for stream_id in targets[uid]:
+                            try:
+                                async with self.lock:
+                                    await self.check(stream_id, uid, dyn, live, render_cache=render_cache)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                logger.exception("处理订阅失败 stream=%s uid=%s", stream_id, uid)
+                    finally:
+                        for path in render_cache.values():
+                            if path:
+                                Path(path).unlink(missing_ok=True)
                     finished = time.monotonic()
                     due[uid] = finished + self.poll_delay(uid, dyn is not None and not live_failed)
                     gap_until = finished + self.config.push.task_gap_secs
@@ -346,8 +346,15 @@ class SubscriptionEngine:
         self._poll_backoff[uid] = delay
         return min(3600.0, delay + random.uniform(0, delay * 0.2))
 
+    async def _record_poll_result(self, success: bool):
+        if success:
+            self._risk_polls = 0
+        elif self.client.last_error_signal:
+            self._risk_polls += 1
+            await self.notify_risk()
+
     async def notify_risk(self):
-        if max(self._risk_polls, getattr(self.client, "risk_count", 0)) < 3 or time.monotonic() - self._risk_notified_at < 21600:
+        if self._risk_polls < 3 or time.monotonic() - self._risk_notified_at < 21600:
             return
         if not self.config.bili.notify_admin_on_auth_or_risk:
             return
@@ -535,7 +542,7 @@ class SubscriptionEngine:
             except Exception as exc:
                 logger.warning("向管理员 %s 发送推送失败提醒未成功: %s", admin_id, type(exc).__name__)
 
-    async def check(self, stream_id: str, uid: int, dyn, live):
+    async def check(self, stream_id: str, uid: int, dyn, live, *, render_cache: RenderCache | None = None):
         sub = self.store.get_subscription(stream_id, uid)
         if not sub:
             return
@@ -568,19 +575,17 @@ class SubscriptionEngine:
                     continue
                 if sent >= self.config.push.dynamic_limit:
                     break
-                await self.deliver(stream_id, sub, result.payload, "dynamic", dyn_id=result.dyn_id)
+                await self.deliver(stream_id, sub, result.payload, "dynamic", render_cache=render_cache, dyn_id=result.dyn_id)
                 sent += 1
         if live and "live" not in sub.filter_types:
             now_live, started, ended = self.parser._evaluate_live_transition(sub, live)
             live_start = self.parser._parse_live_start_timestamp(live) or sub.last_live_start_ts
             if now_live and not started and live_start != sub.last_live_start_ts:
-                sub.last_live_start_ts = live_start
-                await self.store.update_live_status(stream_id, uid, True)
+                await self.store.update_live_status(stream_id, uid, True, live_start_ts=live_start)
             if not (started or ended):
                 return
             if silent or (ended and "live_end" in sub.filter_types):
-                sub.last_live_start_ts = live_start if now_live else 0
-                await self.store.update_live_status(stream_id, uid, now_live)
+                await self.store.update_live_status(stream_id, uid, now_live, live_start_ts=live_start if now_live else 0)
                 return
             name = html.escape(str(live.get("uname") or uid))
             url = f"https://live.bilibili.com/{int(live.get('room_id') or 0)}"
@@ -591,7 +596,8 @@ class SubscriptionEngine:
             payload = RenderPayload(name="MaiBot", avatar=image_to_base64(self.plugin.logo.get_active_path()), banner=image_to_base64(BANNER_PATH),
                                     title=str(live.get("title") or ""), url=url, qrcode=create_qrcode(url), text=text,
                                     image_urls=[str(live.get("cover_from_user") or "")], uid=str(uid))
-            await self.deliver(stream_id, sub, payload, "live", is_live=now_live, live_start=live_start if now_live else 0, offline=ended)
+            await self.deliver(stream_id, sub, payload, "live", is_live=now_live, live_start=live_start if now_live else 0,
+                               offline=ended, render_cache=render_cache, render_id=live_start if ended else 0)
 
     def plain_text(self, payload, nested=False):
         body = payload.summary or render_text_to_plain(payload.text)
@@ -624,11 +630,19 @@ class SubscriptionEngine:
             return [at_segment("all"), text_segment(" ")]
         return [segment for user in sub.at_sub_users for segment in (at_segment(user), text_segment(" "))]
 
-    async def send_payload(self, stream_id: str, payload: RenderPayload, sub=None, category="dynamic", offline=False, skip_mentions=False):
+    async def send_payload(self, stream_id: str, payload: RenderPayload, sub=None, category="dynamic", offline=False,
+                           skip_mentions=False, *, render_cache: RenderCache | None = None, render_id: str | int = ""):
         path = None
         try:
             if self.config.push.render_as_image:
-                path = await self.plugin.renderer.render_dynamic(payload)
+                renderer = self.plugin.renderer
+                if render_cache is None:
+                    path = await renderer.render_dynamic(payload)
+                else:
+                    key = (renderer.style, category, render_id, offline)
+                    if key not in render_cache:
+                        render_cache[key] = await renderer.render_dynamic(payload)
+                    path = render_cache[key]
             mentions = await self.mentions(stream_id, sub, category, offline) if sub and not skip_mentions else []
             if path and not await asyncio.to_thread(is_height_valid, path):
                 if mentions:
@@ -648,13 +662,15 @@ class SubscriptionEngine:
                 segments = await self.plain_segments(payload)
             await self.transport.send(stream_id, segments, forward=self.config.push.forward, mentions=mentions, sync_history=True)
         finally:
-            if path:
+            if path and render_cache is None:
                 Path(path).unlink(missing_ok=True)
 
-    async def deliver(self, stream_id: str, sub, payload, category: str, offline=False, **state):
+    async def deliver(self, stream_id: str, sub, payload, category: str, offline=False, *,
+                      render_cache: RenderCache | None = None, render_id: str | int = "", **state):
         delivery_state = {"stream_id": stream_id, "uid": sub.uid, "category": category, **state}
         try:
-            await self.send_payload(stream_id, payload, sub, category, offline)
+            await self.send_payload(stream_id, payload, sub, category, offline,
+                                    render_cache=render_cache, render_id=render_id or state.get("dyn_id", ""))
         except asyncio.CancelledError:
             raise
         except Exception as exc:

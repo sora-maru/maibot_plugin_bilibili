@@ -93,7 +93,7 @@ class DataManager:
     def _write_text(path: str, content: str) -> None:
         """以原子替换方式保存"""
         directory = os.path.dirname(path) or "."
-        fd, temp_path = tempfile.mkstemp(prefix=".astrbot-plugin-", dir=directory)
+        fd, temp_path = tempfile.mkstemp(prefix=".maibot-bili-", dir=directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(content)
@@ -216,10 +216,11 @@ class DataManager:
 
     async def set_last_success_sub_notify_ts(self, ts: int) -> None:
         next_ts = max(int(ts), 0)
-        if self.get_last_success_sub_notify_ts() == next_ts:
-            return
-        self.data["last_success_sub_notify_ts"] = next_ts
-        await self.save()
+        async with self._write_lock:
+            if self.get_last_success_sub_notify_ts() == next_ts:
+                return
+            self.data["last_success_sub_notify_ts"] = next_ts
+            await self.save()
 
     async def set_credential(self, credential_data: Dict[str, Any] | None):
         """
@@ -240,11 +241,11 @@ class DataManager:
             await self.save()
 
     async def update_up_name(self, sub_user: str, uid: int, up_name: str) -> bool:
-        sub = self.get_subscription(sub_user, uid)
         value = str(up_name or "").strip()
-        if not sub or not value or sub.up_name == value:
-            return False
         async with self._write_lock:
+            sub = self.get_subscription(sub_user, uid)
+            if not sub or not value or sub.up_name == value:
+                return False
             sub.up_name = value
             await self.save()
         return True
@@ -253,19 +254,23 @@ class DataManager:
         """
         更新订阅的最新动态ID。
         """
-        sub = self.get_subscription(sub_user, uid)
-        if sub:
-            sub.record_dynamic(dyn_id, self.recent_dynamic_cache)
-            await self.save()
+        async with self._write_lock:
+            sub = self.get_subscription(sub_user, uid)
+            if sub:
+                sub.record_dynamic(dyn_id, self.recent_dynamic_cache)
+                await self.save()
 
-    async def update_live_status(self, sub_user: str, uid: int, is_live: bool):
+    async def update_live_status(self, sub_user: str, uid: int, is_live: bool, *, live_start_ts: int | None = None):
         """
         更新特定订阅的直播状态。
         """
-        sub = self.get_subscription(sub_user, uid)
-        if sub:
-            sub.is_live = is_live
-            await self.save()
+        async with self._write_lock:
+            sub = self.get_subscription(sub_user, uid)
+            if sub:
+                sub.is_live = is_live
+                if live_start_ts is not None:
+                    sub.last_live_start_ts = live_start_ts
+                await self.save()
 
     async def remove_subscription(self, sub_user: str, uid: int) -> bool:
         """移除一条订阅。"""
@@ -298,21 +303,19 @@ class DataManager:
         """
         移除一个用户的所有订阅（用于管理员指令）。
         """
-        candidate = []
-        for sub_user in self.get_all_subscriptions():
-            third = sub_user.split(":")[2]
-            if third == str(sid) or sid == sub_user:
-                candidate.append(sub_user)
+        async with self._write_lock:
+            candidate = []
+            for sub_user in self.get_all_subscriptions():
+                parts = sub_user.split(":")
+                if sid == sub_user or (len(parts) > 2 and parts[2] == str(sid)):
+                    candidate.append(sub_user)
 
-        if not candidate:
-            msg = "未找到订阅"
-            return msg
+            if not candidate:
+                return "未找到订阅"
 
-        if len(candidate) == 1:
-            self.data["bili_sub_list"].pop(candidate[0])
-            await self.save()
-            msg = f"删除 {sid} 订阅成功"
-            return msg
+            if len(candidate) == 1:
+                self.data["bili_sub_list"].pop(candidate[0])
+                await self.save()
+                return f"删除 {sid} 订阅成功"
 
-        msg = "找到多个订阅者: " + ", ".join(candidate)
-        return msg
+            return "找到多个订阅者: " + ", ".join(candidate)
