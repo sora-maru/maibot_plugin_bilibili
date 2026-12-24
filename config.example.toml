@@ -25,6 +25,12 @@ forward = false
 plain_push_template = ""
 plain_push_forward_template = ""
 reconnect_silent = false
+# 免打扰使用宿主本地时间，可跨午夜。起止相同或格式无效时不生效。
+quiet_hours_enabled = false
+quiet_hours_start = "23:00"
+quiet_hours_end = "08:00"
+# mute_at_all：仅取消全员提醒；delay：结束后补发。
+quiet_hours_mode = "mute_at_all"
 retry_interval_secs = 60
 retry_max_attempts = 3
 notify_admin_on_retry_fail = true

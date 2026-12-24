@@ -893,7 +893,24 @@ def test_all_config_sections_and_fields_have_chinese_labels():
             desc = str(field_meta.get("description") or "")
             assert label and any("\u4e00" <= ch <= "\u9fff" for ch in label), (sec_name, field_name, label)
             assert desc and any("\u4e00" <= ch <= "\u9fff" for ch in desc), (sec_name, field_name, desc)
-    assert total_fields == 29
+    assert total_fields == 33
+
+
+def test_quiet_hours_boundaries_and_invalid(plugin):
+    p, _ = plugin
+    p.config.push.quiet_hours_enabled = True
+    p.config.push.quiet_hours_start, p.config.push.quiet_hours_end = "23:00", "08:00"
+    from datetime import datetime
+    assert p.engine.quiet_hours_end(datetime(2026, 12, 24, 23, 0)) == datetime(2026, 12, 25, 8, 0)
+    assert p.engine.quiet_hours_end(datetime(2026, 12, 25, 7, 59)) == datetime(2026, 12, 25, 8, 0)
+    assert p.engine.quiet_hours_end(datetime(2026, 12, 25, 8, 0)) is None
+    p.config.push.quiet_hours_start, p.config.push.quiet_hours_end = "12:00", "14:00"
+    assert p.engine.quiet_hours_end(datetime(2026, 12, 24, 12, 0)) == datetime(2026, 12, 24, 14, 0)
+    assert p.engine.quiet_hours_end(datetime(2026, 12, 24, 14, 0)) is None
+    p.config.push.quiet_hours_start = p.config.push.quiet_hours_end = "12:00"
+    assert p.engine.quiet_hours_end(datetime(2026, 12, 24, 12, 0)) is None
+    p.config.push.quiet_hours_start = "bad"
+    assert p.engine.quiet_hours_end(datetime(2026, 12, 24, 12, 0)) is None
 
 
 async def test_page_test_preserves_cursor_without_mentions(plugin):
@@ -1136,3 +1153,177 @@ async def test_bangumi_token_hot_update_preserves_engine(plugin):
     await p.on_config_update("self", updated, "2")
     assert p.engine is engine and p.tools["bili_search_hot_videos"] is bili_tool
     assert p.tools["get_bgm_daily_schedule"] is not old_tool
+
+
+async def test_quiet_hours_mute_at_all_preserves_personal_mentions(plugin, monkeypatch):
+    from datetime import datetime
+
+    p, host = plugin
+    sub = await subscribe(p, options="at_all")
+    await p.store.update_subscription("group-stream", 42, [], [], False, at_all=True, add_sub_users=["777"])
+    p.config.push.quiet_hours_enabled = True
+    p.config.push.quiet_hours_mode = "mute_at_all"
+    monkeypatch.setattr(p.engine, "quiet_hours_end", lambda now=None: datetime(2026, 12, 25, 8, 0))
+    await p.engine.check("group-stream", 42, {"items": [dynamic("101"), dynamic("100")]}, None)
+    assert len(host.sent) == 1
+    at_targets = [seg["data"]["target_user_id"] for seg in host.sent[-1][1]["segments"] if seg.get("type") == "at"]
+    assert at_targets == ["777"]
+    assert sub.last == "101"
+
+    host.sent.clear()
+    monkeypatch.setattr(p.engine, "quiet_hours_end", lambda now=None: None)
+    await p.engine.check("group-stream", 42, {"items": [dynamic("102"), dynamic("101")]}, None)
+    assert len(host.sent) == 1
+    at_targets = [seg["data"]["target_user_id"] for seg in host.sent[-1][1]["segments"] if seg.get("type") == "at"]
+    assert at_targets == ["all"]
+
+
+async def test_quiet_hours_delay_defers_and_delivers_after_end(plugin, monkeypatch):
+    from datetime import datetime
+
+    p, host = plugin
+    sub = await subscribe(p)
+    p.config.access.admin_users = ["1"]
+    p.config.push.quiet_hours_enabled = True
+    p.config.push.quiet_hours_start = "23:00"
+    p.config.push.quiet_hours_end = "08:00"
+    p.config.push.quiet_hours_mode = "delay"
+    p.config.push.notify_admin_on_retry_fail = True
+
+    quiet_now = datetime(2026, 12, 24, 23, 30)
+    quiet_end = datetime(2026, 12, 25, 8, 0)
+    monkeypatch.setattr("maibot_plugin_bilibili.services.engine.time.time", lambda: quiet_now.timestamp())
+    await p.engine.check("group-stream", 42, {"items": [dynamic("101"), dynamic("100")]}, None)
+    assert not host.sent
+    assert sub.last == "101"
+    pending = list(p.engine.pending().values())
+    assert len(pending) == 1
+    record = pending[0]
+    assert record["status"] == "deferred"
+    assert record["retry_count"] == 0
+    assert record["next_retry_at"] == pytest.approx(quiet_end.timestamp())
+    assert not record["notified_admin"]
+
+    # Still within quiet hours: should stay deferred without sending
+    assert await p.engine.process_due_retries(now=datetime(2026, 12, 25, 1, 0).timestamp()) == 0
+    assert not host.sent and len(p.engine.pending()) == 1
+
+    # Quiet hours ended: deliver automatically and clear pending record
+    assert await p.engine.process_due_retries(now=quiet_end.timestamp()) == 1
+    assert len(host.sent) == 1
+    assert not p.engine.pending()
+
+
+@pytest.mark.parametrize("max_retries,expected_status,expect_admin_alert", [(3, "retrying", False), (0, "failed", True)])
+async def test_deferred_first_delivery_failure_retry_semantics(plugin, monkeypatch, max_retries, expected_status, expect_admin_alert):
+    from datetime import datetime
+
+    p, host = plugin
+    await subscribe(p)
+    p.config.access.admin_users = ["1"]
+    p.config.push.quiet_hours_enabled = True
+    p.config.push.quiet_hours_start = "23:00"
+    p.config.push.quiet_hours_end = "08:00"
+    p.config.push.quiet_hours_mode = "delay"
+    p.config.push.retry_max_attempts = max_retries
+    p.config.push.notify_admin_on_retry_fail = True
+
+    quiet_now = datetime(2026, 12, 24, 23, 30)
+    quiet_end = datetime(2026, 12, 25, 8, 0)
+    monkeypatch.setattr("maibot_plugin_bilibili.services.engine.time.time", lambda: quiet_now.timestamp())
+    await p.engine.check("group-stream", 42, {"items": [dynamic("101"), dynamic("100")]}, None)
+    assert len(p.engine.pending()) == 1
+
+    orig_rpc = host.rpc
+
+    async def fail_group_only(method, plugin_id="", payload=None, **kwargs):
+        if method == "cap.call" and payload["capability"].startswith("send."):
+            host.confirmed = payload["args"].get("stream_id") != "group-stream"
+        return await orig_rpc(method, plugin_id=plugin_id, payload=payload, **kwargs)
+
+    p._ctx._rpc_call = fail_group_only
+    assert await p.engine.process_due_retries(now=quiet_end.timestamp()) == 1
+    record = next(iter(p.engine.pending().values()))
+    assert record["status"] == expected_status
+    assert record["retry_count"] == 0
+    assert record["notified_admin"] is expect_admin_alert
+    admin_msgs = [item for item in host.sent if item[1].get("stream_id") != "group-stream"]
+    assert bool(admin_msgs) is expect_admin_alert
+
+
+async def test_page_state_structured_filters_and_redacted_diagnostics(plugin):
+    import time as std_time
+
+    p, _ = plugin
+    secret = {
+        "sessdata": "SECRET-SESSDATA-VALUE",
+        "bili_jct": "SECRET-CSRF-VALUE",
+        "buvid3": "SECRET-BUVID3",
+        "dedeuserid": "987654321",
+        "ac_time_value": "SECRET-AC-TIME",
+    }
+    await p.store.set_credential(secret)
+    p.client.set_credential(secret)
+    await subscribe(p, options='lottery "广告 推广" at_all live_atall')
+    p.config.push.quiet_hours_enabled = True
+    p.config.push.quiet_hours_start = "23:00"
+    p.config.push.quiet_hours_end = "08:00"
+    p.config.push.quiet_hours_mode = "delay"
+    p.engine._risk_polls = 2
+    p.engine._poll_backoff[42] = 600.0
+    p.engine.due[42] = std_time.monotonic() + 120.0
+    await p.store.set_last_success_sub_notify_ts(1700000000)
+
+    state = await p.page_state()
+    dumped = json.dumps(state, ensure_ascii=False)
+    for leaked in ("SECRET-SESSDATA-VALUE", "SECRET-CSRF-VALUE", "SECRET-BUVID3", "SECRET-AC-TIME"):
+        assert leaked not in dumped
+
+    sub_item = state["subscriptions"][0]
+    assert sub_item["filter_types"] == ["lottery"]
+    assert sub_item["filter_regex"] == ["广告 推广"]
+    assert sub_item["at_all"] is True
+    assert sub_item["live_atall"] is True
+
+    diag = state["diagnostics"]
+    assert diag["auth_source"] == "qrcode"
+    assert diag["account_uid"] == "987654321"
+    assert diag["risk_polls"] == 2
+    assert diag["last_success_notify_ts"] == 1700000000
+    assert diag["quiet_hours"]["enabled"] is True
+    assert diag["quiet_hours"]["mode"] == "delay"
+    assert len(diag["backoff_uids"]) == 1
+    assert diag["backoff_uids"][0]["uid"] == "42"
+    assert diag["backoff_uids"][0]["delay_secs"] == 600
+    assert diag["pending_counts"] == {"retrying": 0, "deferred": 0, "failed": 0, "legacy": 0}
+
+
+async def test_page_pending_bulk_retry_all_and_clear_failed(plugin):
+    from datetime import datetime
+    from maibot_plugin_bilibili.core.models import RenderPayload
+
+    p, host = plugin
+    await subscribe(p)
+    payload = RenderPayload(name="测试UP", title="测试标题", text="正文", url="https://t.bilibili.com/1")
+    await p.engine._enqueue_retry("group-stream", 42, payload, "dynamic", False, "timeout", dyn_id="201")
+    await p.engine._enqueue_retry(
+        "group-stream", 42, payload, "dynamic", False, "",
+        defer_until=datetime(2099, 1, 1, 8, 0).timestamp(), dyn_id="202",
+    )
+    p.config.push.retry_max_attempts = 0
+    await p.engine._enqueue_retry("group-stream", 42, payload, "dynamic", False, "permanent", dyn_id="203")
+    p.config.push.retry_max_attempts = 3
+
+    statuses_before = sorted(item["status"] for item in p.engine.pending().values())
+    assert statuses_before == ["deferred", "failed", "retrying"]
+
+    cleared = await p.page_pending_bulk("clear_failed")
+    assert cleared["count"] == 1
+    statuses_after_clear = sorted(item["status"] for item in p.engine.pending().values())
+    assert statuses_after_clear == ["deferred", "retrying"]
+
+    retried = await p.page_pending_bulk("retry_all")
+    assert retried["count"] == 2
+    await asyncio.gather(*list(p.tasks), return_exceptions=True)
+    assert len(host.sent) == 2
+    assert not p.engine.pending()

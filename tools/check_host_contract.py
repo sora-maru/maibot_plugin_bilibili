@@ -98,7 +98,7 @@ def check_contract(host: Path, root: Path) -> dict:
     exec(compile(ast.fix_missing_locations(ast.Module(body=[isolated], type_ignores=[])), str(runner_path), "exec"), namespace)
     runner = namespace["PluginRunner"]()
     registration = asyncio.run(runner._build_plugin_registration_payload(meta))
-    assert len(registration.components) == len(components) == 20
+    assert len(registration.components) == len(components) == 21
     assert registration.webui is not None and registration.config_schema
     assert {item.name for item in registration.components} == set(by_name)
     for name in list(sys.modules):

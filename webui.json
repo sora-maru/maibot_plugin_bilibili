@@ -130,6 +130,16 @@
           },
           "confirmation": "确认立即重新尝试推送该条消息？"
         },
+        "retry_all": {
+          "api": "page_pending_bulk",
+          "parameters": {"action": {"type": "string", "required": true, "choices": ["retry_all"]}},
+          "confirmation": "确认立即发送所有可重试的推送？此操作会跳过当前免打扰暂缓。"
+        },
+        "clear_failed": {
+          "api": "page_pending_bulk",
+          "parameters": {"action": {"type": "string", "required": true, "choices": ["clear_failed"]}},
+          "confirmation": "确认清除所有重试已耗尽的记录？等待重试和免打扰暂缓的记录会保留。"
+        },
         "style": {
           "api": "page_style",
           "parameters": {

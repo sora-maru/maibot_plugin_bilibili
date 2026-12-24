@@ -4,9 +4,11 @@ import asyncio
 import base64
 import copy
 import html
+import re
 import time
 import uuid
 import random
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from ..core.constant import BANNER_PATH
@@ -21,6 +23,8 @@ ACTIONS = {
     "DYNAMIC_TYPE_FORWARD": "转发了新动态",
 }
 MAX_FAILED_RECORDS = 50
+PENDING_STATUSES = ("retrying", "deferred", "failed", "legacy")
+QUIET_TIME_FORMAT = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 RenderCache = dict[tuple[str, str, str | int, bool], str | None]
 
 
@@ -35,14 +39,52 @@ class SubscriptionEngine:
         self.silent_until = 0.0
         self.summary_cache = {}
         self._in_flight_retries: set[str] = set()
+        self._retry_lock = asyncio.Lock()
         self._poll_backoff: dict[int, float] = {}
         self.due: dict[int, float] = {}
         self._risk_notified_at = -float("inf")
         self._risk_polls = 0
+        self._invalid_quiet_hours: tuple[str, str] | None = None
 
     @property
     def config(self):
         return self.plugin.config
+
+    def quiet_hours_end(self, now: datetime | None = None) -> datetime | None:
+        push = self.config.push
+        if not push.quiet_hours_enabled:
+            self._invalid_quiet_hours = None
+            return None
+        start, end = push.quiet_hours_start, push.quiet_hours_end
+        if start == end or not (QUIET_TIME_FORMAT.fullmatch(start) and QUIET_TIME_FORMAT.fullmatch(end)):
+            if self._invalid_quiet_hours != (start, end):
+                logger.warning("免打扰时段未生效：起止时间相同或不是有效的二十四小时制时间")
+                self._invalid_quiet_hours = (start, end)
+            return None
+        self._invalid_quiet_hours = None
+        now = datetime.now() if now is None else now
+        current = now.strftime("%H:%M")
+        if start < end:
+            if not start <= current < end:
+                return None
+        elif end <= current < start:
+            return None
+        hour, minute = map(int, end.split(":"))
+        boundary = now.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
+        return boundary + timedelta(days=1) if start > end and current >= start else boundary
+
+    def quiet_hours_status(self) -> dict:
+        push = self.config.push
+        return {"enabled": push.quiet_hours_enabled, "active": self.quiet_hours_end() is not None,
+                "start": push.quiet_hours_start, "end": push.quiet_hours_end, "mode": push.quiet_hours_mode}
+
+    def backoff_status(self, names: dict[int, str]) -> list[dict]:
+        now = time.monotonic()
+        return [
+            {"uid": str(uid), "up_name": names.get(uid, ""), "retry_in_secs": int(self.due[uid] - now),
+             "delay_secs": int(delay)}
+            for uid, delay in sorted(self._poll_backoff.items()) if self.due.get(uid, 0) > now
+        ]
 
     async def save_runtime(self, key: str, value):
         async with self.store._write_lock:
@@ -135,6 +177,8 @@ class SubscriptionEngine:
         category: str,
         offline: bool,
         error_text: str,
+        *,
+        defer_until: float | None = None,
         **state,
     ) -> dict:
         now = time.time()
@@ -150,12 +194,12 @@ class SubscriptionEngine:
             "uid": int(uid),
             "category": category,
             "offline": bool(offline),
-            "status": "failed" if exhausted else "retrying",
+            "status": "deferred" if defer_until is not None else ("failed" if exhausted else "retrying"),
             "retry_count": 0,
             "max_retries": max_retries,
             "time": now_int,
-            "last_attempt_at": now_int,
-            "next_retry_at": 0 if exhausted else now + interval,
+            "last_attempt_at": 0 if defer_until is not None else now_int,
+            "next_retry_at": defer_until if defer_until is not None else (0 if exhausted else now + interval),
             "last_error": error_text,
             "notified_admin": False,
             "up_name": str(payload.name or ""),
@@ -231,11 +275,7 @@ class SubscriptionEngine:
                 await self.store.save()
                 return {"action": "retry_legacy", "task_id": target_key}
             else:
-                record["status"] = "retrying"
-                record["retry_count"] = 0
-                record["max_retries"] = max(1, int(self.config.push.retry_max_attempts))
-                record["next_retry_at"] = 0
-                record["notified_admin"] = False
+                self._reset_retry(record)
                 pending[target_key] = record
                 self.store.data["pending_deliveries"] = pending
                 await self.store.save()
@@ -243,6 +283,33 @@ class SubscriptionEngine:
         if "payload" not in record:
             await self.commit_delivery(record)
         return {"action": "ack", "task_id": target_key}
+
+    def _reset_retry(self, record: dict):
+        record.update(status="retrying", retry_count=0, max_retries=max(1, int(self.config.push.retry_max_attempts)),
+                      next_retry_at=0, notified_admin=False)
+
+    @staticmethod
+    def _has_retry_payload(record: dict) -> bool:
+        return isinstance(record.get("payload"), dict) and bool(record["payload"])
+
+    async def resolve_pending_bulk(self, action: str) -> int:
+        if action not in {"retry_all", "clear_failed"}:
+            raise ValueError("不支持此批量处理方式")
+        count = 0
+        async with self.store._write_lock:
+            pending = self.pending()
+            for key, record in list(pending.items()):
+                if action == "clear_failed" and record["status"] == "failed":
+                    del pending[key]
+                elif action == "retry_all" and record["status"] in PENDING_STATUSES[:-1] and self._has_retry_payload(record):
+                    self._reset_retry(record)
+                else:
+                    continue
+                count += 1
+            if count:
+                self.store.data["pending_deliveries"] = pending
+                await self.store.save()
+        return count
 
     async def commit_delivery(self, delivery: dict):
         stream_id, uid = delivery["stream_id"], int(delivery["uid"])
@@ -374,24 +441,42 @@ class SubscriptionEngine:
                 await asyncio.sleep(5)
 
     async def process_due_retries(self, now: float | None = None, task_id: str | None = None) -> int:
-        current_ts = time.time() if now is None else float(now)
-        pending = self.pending()
-        due_items = []
-        for key, record in pending.items():
-            if task_id is not None and key != task_id:
-                continue
-            if record.get("status") != "retrying" or "payload" not in record:
-                continue
-            if key in self._in_flight_retries:
-                continue
-            if float(record.get("next_retry_at") or 0) <= current_ts:
-                due_items.append((key, record))
-        due_items.sort(key=lambda item: (float(item[1].get("next_retry_at") or 0), item[1].get("time", 0)))
-        processed = 0
-        for key, record in due_items:
-            await self._retry_single(key, record, current_ts)
-            processed += 1
-        return processed
+        async with self._retry_lock:
+            current_ts = time.time() if now is None else float(now)
+            defer_until = self._delay_until(current_ts)
+            pending = self.pending()
+            due_items = sorted(pending.items(), key=lambda item: (float(item[1]["next_retry_at"] or 0), item[1]["time"] if "time" in item[1] else 0))
+            processed = 0
+            for key, snapshot in due_items:
+                if task_id is not None and key != task_id:
+                    continue
+                record = self.store.data.get("pending_deliveries", {}).get(key)
+                if not isinstance(record, dict) or not self._has_retry_payload(record):
+                    continue
+                if any(record.get(field) != snapshot.get(field) for field in ("status", "next_retry_at", "retry_count") if field in record):
+                    continue
+                status = snapshot["status"]
+                next_at = float(snapshot["next_retry_at"] or 0)
+                if status == "deferred":
+                    if defer_until is not None:
+                        if next_at != defer_until:
+                            async with self.store._write_lock:
+                                if self.store.data["pending_deliveries"].get(key) is record and record.get("status") == "deferred":
+                                    record["next_retry_at"] = defer_until
+                                    await self.store.save()
+                        continue
+                elif status != "retrying" or next_at > current_ts or (defer_until is not None and next_at != 0):
+                    continue
+                await self._retry_single(key, snapshot, current_ts)
+                processed += 1
+            return processed
+
+    def _delay_until(self, now: float) -> float | None:
+        if self.config.push.quiet_hours_mode == "delay":
+            end = self.quiet_hours_end(datetime.fromtimestamp(now))
+            if end is not None:
+                return end.timestamp()
+        return None
 
     async def _retry_single(self, key: str, record: dict, now: float):
         if key in self._in_flight_retries:
@@ -431,13 +516,14 @@ class SubscriptionEngine:
                     if not isinstance(raw, dict) or key not in raw:
                         return
                     current = raw[key]
-                    retry_count = int(current.get("retry_count", 0)) + 1
+                    was_deferred = current.get("status") == "deferred"
+                    retry_count = 0 if was_deferred else int(current.get("retry_count", 0)) + 1
                     current["retry_count"] = retry_count
                     current["max_retries"] = max_retries
                     current["last_attempt_at"] = int(now)
                     current["last_error"] = error_text
                     current["skip_mentions"] = bool(current.get("skip_mentions") or getattr(exc, "skip_mentions", False))
-                    if retry_count >= max_retries:
+                    if (was_deferred and max_retries <= 0) or (not was_deferred and retry_count >= max_retries):
                         current["status"] = "failed"
                         current["next_retry_at"] = 0
                         should_notify = self.config.push.notify_admin_on_retry_fail and not current.get("notified_admin")
@@ -457,7 +543,7 @@ class SubscriptionEngine:
                         await self._notify_admins_and_mark(key, updated_record)
                 else:
                     logger.warning(
-                        "订阅推送第 %s/%s 次重试失败，将在 %s 秒后再次重试 stream=%s uid=%s error=%s",
+                        "订阅推送失败（已重试 %s/%s 次），将在 %s 秒后再次重试 stream=%s uid=%s error=%s",
                         updated_record["retry_count"], max_retries, interval, stream_id, uid, error_text,
                     )
                 return
@@ -626,7 +712,8 @@ class SubscriptionEngine:
         stream = await self.transport.session(stream_id)
         if not stream.get("group_id"):
             return []
-        if (sub.at_all or (category == "live" and sub.live_atall)) and await self.transport.can_at_all(stream_id):
+        mute_all = self.config.push.quiet_hours_mode == "mute_at_all" and self.quiet_hours_end() is not None
+        if not mute_all and (sub.at_all or (category == "live" and sub.live_atall)) and await self.transport.can_at_all(stream_id):
             return [at_segment("all"), text_segment(" ")]
         return [segment for user in sub.at_sub_users for segment in (at_segment(user), text_segment(" "))]
 
@@ -668,6 +755,11 @@ class SubscriptionEngine:
     async def deliver(self, stream_id: str, sub, payload, category: str, offline=False, *,
                       render_cache: RenderCache | None = None, render_id: str | int = "", **state):
         delivery_state = {"stream_id": stream_id, "uid": sub.uid, "category": category, **state}
+        defer_until = self._delay_until(time.time())
+        if defer_until is not None:
+            await self._enqueue_retry(stream_id, sub.uid, payload, category, offline, "", defer_until=defer_until, **state)
+            await self.commit_delivery(delivery_state)
+            return False
         try:
             await self.send_payload(stream_id, payload, sub, category, offline,
                                     render_cache=render_cache, render_id=render_id or state.get("dyn_id", ""))

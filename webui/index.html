@@ -4,31 +4,89 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Bilibili 订阅管理</title>
 <style>
-:root{color-scheme:light dark;font-family:system-ui,"Microsoft YaHei",sans-serif;font-size:14px}*{box-sizing:border-box}body{margin:0;padding:24px;background:Canvas;color:CanvasText}main{max-width:1100px;margin:auto}h1{font-size:24px;margin:0 0 8px}h2{font-size:18px}p{line-height:1.7}.muted{opacity:.7}.panel{border:1px solid color-mix(in srgb,CanvasText 18%,transparent);border-radius:14px;padding:20px;margin:18px 0}label{display:block;margin:12px 0 6px}input,select,button{font:inherit;border:1px solid color-mix(in srgb,CanvasText 25%,transparent);border-radius:8px;padding:9px;background:Canvas;color:CanvasText}input,select{width:100%}button{cursor:pointer;margin:4px 6px 4px 0}button:disabled{opacity:.5;cursor:wait}button.primary{background:#e75583;color:#fff;border-color:#e75583}.row{display:flex;gap:16px;align-items:flex-end}.row>div{flex:1}.toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}table{width:100%;border-collapse:collapse;min-width:650px}th,td{text-align:left;padding:12px 8px;border-bottom:1px solid color-mix(in srgb,CanvasText 15%,transparent);vertical-align:top;overflow-wrap:anywhere}th{opacity:.65}td small{display:block;opacity:.65;margin-top:5px}.tablewrap{overflow:auto}.danger{color:#e5484d}#notice{padding:12px 0;white-space:pre-wrap;min-height:42px}#status{display:inline-block;padding:6px 12px;border-radius:20px;background:color-mix(in srgb,#e75583 13%,Canvas)}code{overflow-wrap:anywhere}@media(max-width:650px){body{padding:12px}.row{display:block}.panel{padding:14px}}
-@supports not (color:color-mix(in srgb,black,white)) {.panel{border:1px solid #8885}input,select,button{border:1px solid #8888}th,td{border-bottom:1px solid #8884}#status{background:#e7558320}}
+:root{color-scheme:light dark;font-family:system-ui,"Microsoft YaHei",sans-serif;font-size:14px}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:Canvas;color:CanvasText;overflow-x:hidden}
+main{max-width:1100px;margin:auto;min-width:0}
+h1{font-size:24px;margin:0 0 8px}
+h2{font-size:18px;margin:0 0 12px}
+p{line-height:1.7}
+.muted{opacity:.72}
+.panel{border:1px solid color-mix(in srgb,CanvasText 18%,transparent);border-radius:14px;padding:20px;margin:18px 0;min-width:0}
+label{display:block;margin:12px 0 6px}
+input,select,textarea,button{font:inherit;border:1px solid color-mix(in srgb,CanvasText 25%,transparent);border-radius:8px;padding:9px;background:Canvas;color:CanvasText;max-width:100%}
+input,select,textarea{width:100%}
+input[type=checkbox]{width:auto;margin:0 6px 0 0;vertical-align:middle}
+fieldset{border:1px solid color-mix(in srgb,CanvasText 16%,transparent);border-radius:10px;padding:10px 14px;margin:14px 0;min-width:0;max-width:100%}
+legend{padding:0 6px;font-weight:600}
+.checks{display:flex;flex-wrap:wrap;gap:6px 18px}
+.checks label{display:inline-flex;align-items:center;margin:4px 0;cursor:pointer}
+.diag-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px 16px}
+.diag-item{border:1px solid color-mix(in srgb,CanvasText 12%,transparent);border-radius:10px;padding:10px 12px;min-width:0;overflow-wrap:anywhere}
+.diag-item strong{display:block;font-size:12px;opacity:.7;margin-bottom:4px}
+button{cursor:pointer;margin:4px 6px 4px 0}
+button:disabled{opacity:.5;cursor:wait}
+button.primary{background:#e75583;color:#fff;border-color:#e75583}
+.row{display:flex;gap:16px;align-items:flex-end;min-width:0}
+.row>div{flex:1;min-width:0}
+.toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+table{width:100%;border-collapse:collapse;min-width:650px}
+th,td{text-align:left;padding:12px 8px;border-bottom:1px solid color-mix(in srgb,CanvasText 15%,transparent);vertical-align:top;overflow-wrap:anywhere}
+th{opacity:.65}
+td small{display:block;opacity:.65;margin-top:5px}
+.tablewrap{overflow:auto}
+.danger{color:#e5484d}
+#notice{padding:12px 0;white-space:pre-wrap;min-height:42px}
+#status{display:inline-block;padding:6px 12px;border-radius:20px;background:color-mix(in srgb,#e75583 13%,Canvas)}
+code{overflow-wrap:anywhere}
+@media(max-width:650px){body{padding:12px}.row{display:block}.panel{padding:14px}.diag-grid{grid-template-columns:1fr}}
+@supports not (color:color-mix(in srgb,black,white)) {.panel,fieldset,.diag-item{border:1px solid #8885}input,select,textarea,button{border:1px solid #8888}th,td{border-bottom:1px solid #8884}#status{background:#e7558320}}
 </style></head>
 <body><main>
-<div class="toolbar"><div><h1>Bilibili 订阅管理</h1><span class="muted">按聊天管理 UP 主动态与直播提醒</span></div><button id="refresh">刷新</button></div>
+<div class="toolbar"><div><h1>Bilibili 订阅管理</h1><span class="muted">按聊天管理 UP 主动态与直播提醒</span></div><button id="refresh" type="button">刷新</button></div>
 <p id="status">正在连接插件……</p><div id="notice" role="status" aria-live="polite"></div>
-<section class="panel"><h2>B站账号登录</h2><p id="loginstate" role="status">正在读取登录状态</p><button id="login">生成扫码二维码</button><button id="logout">退出登录</button><div><img id="qrcode" alt="请使用哔哩哔哩应用扫码登录" hidden style="width:220px;max-width:100%;height:auto"></div><p class="muted">二维码有效期约三分钟。登录凭据仅加密保存在服务端，不会返回页面。</p></section>
+
+<section class="panel"><h2>B站账号登录</h2><p id="loginstate" role="status">正在读取登录状态</p><button id="login" type="button">生成扫码二维码</button><button id="logout" type="button">退出登录</button><div><img id="qrcode" alt="请使用哔哩哔哩应用扫码登录" hidden style="width:220px;max-width:100%;height:auto"></div><p class="muted">二维码有效期约三分钟。登录凭据仅加密保存在服务端，不会返回页面。</p></section>
+
+<section class="panel"><h2>运行状态与诊断</h2><div id="diagnostics" class="diag-grid"><div class="diag-item">正在读取运行状态……</div></div></section>
+
 <section class="panel"><h2>添加或编辑订阅</h2>
 <form id="editor">
 <label for="stream">目标聊天</label><select id="stream" required></select>
 <div class="row"><div><label for="uid">B站 UID</label><input id="uid" inputmode="numeric" pattern="[0-9]+" required placeholder="UP 主的数字 UID"></div><div><button id="lookup" type="button">查询 UP 主</button><span id="upname"></span></div></div>
-<label for="options">过滤器与提醒选项</label><input id="options" maxlength="2000" placeholder="例如 lottery forward live_atall">
-<p class="muted">过滤类型：forward、lottery、video、article、draw、live、live_end、forward_lottery。其他词按正则过滤，含空格的表达式用引号包裹。at_all 开启动态及开播 @全体；live_atall 仅开播 @全体；下播不 @。</p>
+<fieldset><legend>动态与直播过滤（勾选即屏蔽对应类型）</legend><div class="checks">
+<label><input class="visual-option" type="checkbox" data-option="forward"> 过滤转发动态</label>
+<label><input class="visual-option" type="checkbox" data-option="forward_lottery"> 过滤转发抽奖</label>
+<label><input class="visual-option" type="checkbox" data-option="lottery"> 过滤互动抽奖</label>
+<label><input class="visual-option" type="checkbox" data-option="video"> 过滤视频投稿</label>
+<label><input class="visual-option" type="checkbox" data-option="article"> 过滤专栏文章</label>
+<label><input class="visual-option" type="checkbox" data-option="draw"> 过滤图文与文字</label>
+<label><input class="visual-option" type="checkbox" data-option="live"> 关闭直播提醒</label>
+<label><input class="visual-option" type="checkbox" data-option="live_end"> 关闭下播提醒</label>
+</div></fieldset>
+<fieldset><legend>群 @ 提醒选项（下播不触发 @）</legend><div class="checks">
+<label><input class="visual-option" type="checkbox" data-option="at_all"> 动态与开播 @全体</label>
+<label><input class="visual-option" type="checkbox" data-option="live_atall"> 仅开播 @全体</label>
+</div></fieldset>
+<label for="regex">正则或关键词过滤（每行一条，可选）</label><textarea id="regex" rows="3" placeholder="例如：广告&#10;带 空格 的关键词会自动加引号"></textarea>
 <label for="atusers">需要单独 @ 的 QQ 号</label><input id="atusers" maxlength="2000" placeholder="多个 QQ 号用空格或逗号分隔">
-<p class="muted">保存会覆盖该聊天、该 UP 主的过滤条件与提醒名单。移除 at_all 或 live_atall 后保存即可关闭对应选项。</p>
+<p class="muted">保存会覆盖该聊天、该 UP 主的过滤条件与提醒名单。取消勾选对应项后保存即可关闭。</p>
 <button class="primary" type="submit">保存订阅</button><button id="clear" type="button">清空表单</button>
 </form></section>
-<section class="panel"><div class="toolbar"><h2>当前订阅</h2><span id="count"></span></div><div class="row"><div><label for="search">搜索订阅</label><input id="search" type="search" placeholder="聊天名、昵称、UID 或过滤选项"></div><div><label for="chatfilter">筛选聊天</label><select id="chatfilter"><option value="">全部聊天</option></select></div></div><div class="tablewrap"><table><thead><tr><th>聊天 / UP 主</th><th>过滤与提醒</th><th>操作</th></tr></thead><tbody id="records"></tbody></table></div></section>
-<section class="panel"><h2>推送重试与失败记录</h2><p class="muted">发送失败后会自动按配置间隔重试（默认每 1 分钟一次、最多 3 次），不会堵塞后续新消息；全部重试失败后将私聊通知管理员。你也可以在此手动立即重试或清除记录。</p><div id="pending"></div></section>
-<section class="panel"><h2>卡片样式与头像</h2><div class="row"><div><label for="style">样式</label><select id="style"><option value="template_1">经典风格</option><option value="template_2">B站粉风格</option><option value="simple">简约风格</option></select></div><div><button id="savestyle">切换样式</button></div></div>
-<label for="logo">自定义卡片头像</label><input id="logo" type="file" accept="image/png,image/jpeg,image/webp"><p id="logostate" class="muted"></p><button id="upload">上传头像</button><button id="resetlogo">恢复默认头像</button></section>
-<p class="muted">B站登录：先在插件配置 access.admin_users 填入管理员 QQ 号，再由管理员私聊机器人发送 /bili_login。配置中的 SESSDATA 也可使用。图片卡片需要 MaiBot 的浏览器渲染服务可用，渲染失败时会发送文字与原图。</p>
+
+<section class="panel"><div class="toolbar"><h2>当前订阅</h2><span id="count"></span></div><div class="row"><div><label for="search">搜索订阅</label><input id="search" type="search" placeholder="聊天名、昵称、UID、中文标签或过滤关键字"></div><div><label for="chatfilter">筛选聊天</label><select id="chatfilter"><option value="">全部聊天</option></select></div></div><div class="tablewrap"><table><thead><tr><th>聊天 / UP 主</th><th>过滤与提醒</th><th>操作</th></tr></thead><tbody id="records"></tbody></table></div></section>
+
+<section class="panel"><div class="toolbar"><h2>推送重试、暂缓与失败记录</h2><div><button id="retryall" type="button">全部立即重试</button><button id="clearfailed" type="button" class="danger">清除全部失败记录</button></div></div><p class="muted">发送失败后会自动按配置间隔重试（默认每 1 分钟一次、最多 3 次），不会堵塞后续新消息；免打扰延迟模式下的消息会在此显示预计发送时间；全部重试失败后将私聊通知管理员。</p><div id="pending"></div></section>
+
+<section class="panel"><h2>卡片样式与头像</h2><div class="row"><div><label for="style">样式</label><select id="style"><option value="template_1">经典风格</option><option value="template_2">B站粉风格</option><option value="simple">简约风格</option></select></div><div><button id="savestyle" type="button">切换样式</button></div></div>
+<label for="logo">自定义卡片头像</label><input id="logo" type="file" accept="image/png,image/jpeg,image/webp"><p id="logostate" class="muted"></p><button id="upload" type="button">上传头像</button><button id="resetlogo" type="button">恢复默认头像</button></section>
+
+<p class="muted">B站登录：先在插件配置 access.admin_users 填入管理员 QQ 号，再在上方扫码或由管理员私聊机器人发送 /bili_login。图片卡片需要 MaiBot 的浏览器渲染服务可用，渲染失败时会发送文字与原图。</p>
 </main>
 <script>
-const $=id=>document.getElementById(id);let state=null,bridgeQueue=Promise.resolve(),loginTimer=null;
+const $=id=>document.getElementById(id);
+const OPTION_LABELS={forward:'过滤转发',forward_lottery:'过滤转发抽奖',lottery:'过滤互动抽奖',video:'过滤视频',article:'过滤专栏',draw:'过滤图文与文字',live:'关闭直播提醒',live_end:'关闭下播提醒',at_all:'动态与开播@全体',live_atall:'仅开播@全体'};
+let state=null,bridgeQueue=Promise.resolve(),loginTimer=null;
 function bridge(method,...args){const request=bridgeQueue.then(()=>maibot[method](...args));bridgeQueue=request.catch(()=>{});return request;}
 function loginStatus(result){const labels={idle:'未进行扫码',pending:'等待扫码与确认',success:'扫码登录成功',timeout:'二维码已过期，请重新生成',error:'扫码失败，请重试'};$('loginstate').textContent=(result.logged_in?'已配置登录凭据':'尚未配置登录凭据')+' · '+(labels[result.status]||'');if(result.status!=='pending'){$('qrcode').hidden=true;$('qrcode').removeAttribute('src');}}
 async function pollLogin(){try{const result=await bridge('query','login_status');loginStatus(result);if(result.status==='pending')loginTimer=setTimeout(pollLogin,2000);else await load();}catch(error){tell('读取扫码状态失败，可点击刷新重试',true);}}
@@ -36,21 +94,145 @@ function tell(text,error=false){$('notice').textContent=text;$('notice').classNa
 async function run(fn){const buttons=[...document.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);try{await fn();}catch(e){tell(e.message||String(e),true);}finally{buttons.forEach(b=>b.disabled=false);}}
 function button(label,fn,danger=false){const b=document.createElement('button');b.type='button';b.textContent=label;if(danger)b.className='danger';b.onclick=()=>run(fn);return b;}
 async function action(name,args={}){const result=await bridge('action',name,args);tell(result.message||'操作已完成');await load();return result;}
-function clear(){ $('uid').value='';$('options').value='';$('atusers').value='';$('upname').textContent='';}
-async function load(){
- state=await bridge('query','state');const old=$('stream').value;$('stream').replaceChildren();
- for(const s of state.streams){const o=document.createElement('option');o.value=s.stream_id;o.textContent=s.name+' · '+s.stream_id;$('stream').append(o);}if([...$('stream').options].some(o=>o.value===old))$('stream').value=old;
- $('status').textContent=(state.logged_in?'B站凭据已配置':'尚未配置B站凭据')+' · '+state.subscriptions.length+' 条订阅';$('count').textContent=state.subscriptions.length+' 条';$('style').value=state.style;$('logostate').textContent=state.logo_customized?'正在使用自定义头像':'正在使用默认头像';
- const selected=$('chatfilter').value;$('chatfilter').replaceChildren(new Option('全部聊天',''));const chats=new Map(state.streams.map(item=>[item.stream_id,item.name]));for(const record of state.subscriptions)if(!chats.has(record.stream_id))chats.set(record.stream_id,record.session_name);for(const [value,label] of chats)$('chatfilter').append(new Option(label,value));$('chatfilter').value=chats.has(selected)?selected:'';renderRecords();
- $('pending').replaceChildren();for(const p of state.pending){const div=document.createElement('div');const text=document.createElement('p');const st=p.status==='retrying'?`等待自动重试（${p.retry_count||0}/${p.max_retries||3}）`+(p.next_retry_at?' · 下次 '+new Date(p.next_retry_at*1000).toLocaleTimeString():''):p.status==='failed'?`重试已耗尽（${p.retry_count||0}/${p.max_retries||3}）`:'旧版记录';text.textContent='UID '+p.uid+' · '+p.category+' · '+st+' · '+p.stream_id+' · '+new Date((p.last_attempt_at||p.time)*1000).toLocaleString()+(p.last_error?' · '+p.last_error:'');const payload={stream_id:p.stream_id,uid:String(p.uid),task_id:p.id||''};div.append(text,button('立即重试',()=>action('retry',{...payload,resolution:'retry'})),button('清除记录',()=>action('ack',{...payload,resolution:'ack'}),true));$('pending').append(div);}if(!state.pending.length)$('pending').textContent='当前没有待重试或失败的推送记录。';
+function selectedOptions(){
+  const values=[...document.querySelectorAll('.visual-option:checked')].map(x=>x.dataset.option);
+  const regex=$('regex').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean).map(x=>/[\s"']/.test(x)?JSON.stringify(x):x);
+  return [...values,...regex].join(' ');
 }
-function renderRecords(){if(!state)return;const query=$('search').value.trim().toLocaleLowerCase(),chat=$('chatfilter').value;const records=state.subscriptions.filter(record=>(!chat||record.stream_id===chat)&&[record.session_name,record.up_name,record.uid,record.options,record.stream_id].join(' ').toLocaleLowerCase().includes(query));$('count').textContent=records.length+' / '+state.subscriptions.length+' 条';$('records').replaceChildren();for(const record of records){const row=document.createElement('tr'),name=document.createElement('td'),options=document.createElement('td'),actions=document.createElement('td');name.textContent=record.session_name+' / '+(record.up_name?record.up_name+' · ':'')+'UID '+record.uid;const detail=document.createElement('small');detail.textContent=record.stream_id;name.append(detail);options.textContent=(record.options||'不设置过滤')+' · @订阅者：'+(record.at_users.join(', ')||'无')+(record.pending?' · 有重试记录':'');const args={stream_id:record.stream_id,uid:record.uid};actions.append(button('编辑',async()=>{$('stream').value=record.stream_id;$('uid').value=record.uid;$('options').value=record.options;$('atusers').value=record.at_users.join(' ');$('upname').textContent=record.up_name||'';$('editor').scrollIntoView({behavior:'smooth'});}),button('测试推送',()=>action('test',args)),button('删除',()=>action('delete',args),true));row.append(name,options,actions);$('records').append(row);}if(!records.length){const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=3;cell.textContent='没有匹配的订阅';row.append(cell);$('records').append(row);}}
-$('search').oninput=renderRecords;$('chatfilter').onchange=renderRecords;
+function fillOptions(record){
+  const types=new Set(record.filter_types||[]);
+  document.querySelectorAll('.visual-option').forEach(x=>{
+    const key=x.dataset.option;
+    x.checked=types.has(key)||(key==='at_all'&&record.at_all===true)||(key==='live_atall'&&record.live_atall===true);
+  });
+  $('regex').value=(record.filter_regex||[]).join('\n');
+}
+function clearForm(){
+  $('uid').value='';
+  $('regex').value='';
+  document.querySelectorAll('.visual-option').forEach(x=>{x.checked=false;});
+  $('atusers').value='';
+  $('upname').textContent='';
+}
+function renderDiagnostics(){
+  const d=(state&&state.diagnostics)||{};
+  const q=d.quiet_hours||{};
+  const counts=d.pending_counts||{};
+  const authMap={qrcode:'扫码凭据（加密存储）',config:'配置项 SESSDATA',none:'未配置'};
+  const modeMap={mute_at_all:'仅取消 @全体',delay:'时段结束后补发'};
+  const quietText=q.enabled?`已启用（${q.start||''}–${q.end||''}，${modeMap[q.mode]||q.mode||''}，当前${q.active?'生效中':'未生效'}）`:'未启用';
+  const backoffList=(d.backoff_uids||[]).map(x=>`${x.up_name?x.up_name+' · ':''}UID ${x.uid}（剩余 ${x.retry_in_secs} 秒 / 退避 ${x.delay_secs} 秒）`).join('；')||'全部正常';
+  const items=[
+    ['登录凭据来源',(authMap[d.auth_source]||'未配置')+(d.account_uid?' · UID '+d.account_uid:'')],
+    ['免打扰时段',quietText],
+    ['最近成功推送',d.last_success_notify_ts?new Date(d.last_success_notify_ts*1000).toLocaleString():'暂无记录'],
+    ['连续风控计数',`${d.risk_polls||0} 次`],
+    ['待处理队列',`待重试 ${counts.retrying||0} · 免打扰暂缓 ${counts.deferred||0} · 已失败 ${counts.failed||0}`],
+    ['退避中的 UP 主',backoffList]
+  ];
+  const nodes=items.map(([label,value])=>{
+    const card=document.createElement('div');
+    card.className='diag-item';
+    const title=document.createElement('strong');
+    title.textContent=label;
+    const text=document.createElement('span');
+    text.textContent=value;
+    card.append(title,text);
+    return card;
+  });
+  $('diagnostics').replaceChildren(...nodes);
+}
+async function load(){
+  state=await bridge('query','state');
+  const old=$('stream').value;
+  $('stream').replaceChildren();
+  for(const s of state.streams){const o=document.createElement('option');o.value=s.stream_id;o.textContent=s.name+' · '+s.stream_id;$('stream').append(o);}
+  if([...$('stream').options].some(o=>o.value===old))$('stream').value=old;
+  $('status').textContent=(state.logged_in?'B站凭据已配置':'尚未配置B站凭据')+' · '+state.subscriptions.length+' 条订阅';
+  $('count').textContent=state.subscriptions.length+' 条';
+  $('style').value=state.style;
+  $('logostate').textContent=state.logo_customized?'正在使用自定义头像':'正在使用默认头像';
+  const selected=$('chatfilter').value;
+  $('chatfilter').replaceChildren(new Option('全部聊天',''));
+  const chats=new Map(state.streams.map(item=>[item.stream_id,item.name]));
+  for(const record of state.subscriptions)if(!chats.has(record.stream_id))chats.set(record.stream_id,record.session_name);
+  for(const [value,label] of chats)$('chatfilter').append(new Option(label,value));
+  $('chatfilter').value=chats.has(selected)?selected:'';
+  renderDiagnostics();
+  renderRecords();
+  $('pending').replaceChildren();
+  for(const p of state.pending){
+    const div=document.createElement('div');
+    const text=document.createElement('p');
+    const st=p.status==='retrying'
+      ?`等待自动重试（${p.retry_count||0}/${p.max_retries||3}）`+(p.next_retry_at?' · 下次 '+new Date(p.next_retry_at*1000).toLocaleTimeString():'')
+      :p.status==='deferred'
+        ?`免打扰暂缓（预计发送时间 ${p.next_retry_at?new Date(p.next_retry_at*1000).toLocaleString():'待定'}）`
+        :p.status==='failed'
+          ?`重试已耗尽（${p.retry_count||0}/${p.max_retries||3}）`
+          :'旧版记录';
+    const ts=p.last_attempt_at||p.time;
+    text.textContent='UID '+p.uid+' · '+p.category+' · '+st+' · '+p.stream_id+(ts?' · '+new Date(ts*1000).toLocaleString():'')+(p.last_error?' · '+p.last_error:'');
+    const payload={stream_id:p.stream_id,uid:String(p.uid),task_id:p.id||''};
+    div.append(text,button('立即重试',()=>action('retry',{...payload,resolution:'retry'})),button('清除记录',()=>action('ack',{...payload,resolution:'ack'}),true));
+    $('pending').append(div);
+  }
+  if(!state.pending.length)$('pending').textContent='当前没有待重试、暂缓或失败的推送记录。';
+}
+function formatRecordOptions(record){
+  const parts=[
+    ...(record.filter_types||[]).map(x=>OPTION_LABELS[x]||x),
+    ...(record.filter_regex||[]).map(x=>'正则：'+x),
+    record.at_all?OPTION_LABELS.at_all:'',
+    record.live_atall?OPTION_LABELS.live_atall:''
+  ].filter(Boolean);
+  return parts.length?parts.join('、'):(record.options||'不设置过滤');
+}
+function renderRecords(){
+  if(!state)return;
+  const query=$('search').value.trim().toLocaleLowerCase(),chat=$('chatfilter').value;
+  const records=state.subscriptions.filter(record=>{
+    if(chat&&record.stream_id!==chat)return false;
+    const labelText=formatRecordOptions(record);
+    return [record.session_name,record.up_name,record.uid,record.options,labelText,record.stream_id,...(record.filter_types||[]),...(record.filter_regex||[])].join(' ').toLocaleLowerCase().includes(query);
+  });
+  $('count').textContent=records.length+' / '+state.subscriptions.length+' 条';
+  $('records').replaceChildren();
+  for(const record of records){
+    const row=document.createElement('tr'),name=document.createElement('td'),options=document.createElement('td'),actions=document.createElement('td');
+    name.textContent=record.session_name+' / '+(record.up_name?record.up_name+' · ':'')+'UID '+record.uid;
+    const detail=document.createElement('small');
+    detail.textContent=record.stream_id;
+    name.append(detail);
+    options.textContent=formatRecordOptions(record)+' · @订阅者：'+(record.at_users.join(', ')||'无')+(record.pending?' · 有待处理记录':'');
+    const args={stream_id:record.stream_id,uid:record.uid};
+    actions.append(
+      button('编辑',async()=>{
+        $('stream').value=record.stream_id;
+        $('uid').value=record.uid;
+        fillOptions(record);
+        $('atusers').value=record.at_users.join(' ');
+        $('upname').textContent=record.up_name||'';
+        $('editor').scrollIntoView({behavior:'smooth'});
+      }),
+      button('测试推送',()=>action('test',args)),
+      button('删除',()=>action('delete',args),true)
+    );
+    row.append(name,options,actions);
+    $('records').append(row);
+  }
+  if(!records.length){const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=3;cell.textContent='没有匹配的订阅';row.append(cell);$('records').append(row);}
+}
+$('search').oninput=renderRecords;
+$('chatfilter').onchange=renderRecords;
 $('login').onclick=()=>run(async()=>{clearTimeout(loginTimer);const result=await bridge('action','login_start');if(result.status==='pending'&&/^data:image\/png;base64,/.test(result.image||'')){$('qrcode').src=result.image;$('qrcode').hidden=false;}$('loginstate').textContent='等待扫码与确认';loginTimer=setTimeout(pollLogin,2000);});
 $('logout').onclick=()=>run(async()=>{clearTimeout(loginTimer);const result=await action('logout');loginStatus(result);});
 window.addEventListener('pagehide',()=>clearTimeout(loginTimer));
-$('refresh').onclick=()=>run(async()=>{await load();clearTimeout(loginTimer);const status=await bridge('query','login_status');loginStatus(status);if(status.status==='pending')loginTimer=setTimeout(pollLogin,2000);});$('clear').onclick=clear;
-$('editor').onsubmit=e=>{e.preventDefault();run(()=>action('save',{stream_id:$('stream').value,uid:$('uid').value,options:$('options').value,at_users:$('atusers').value}));};
+$('refresh').onclick=()=>run(async()=>{await load();clearTimeout(loginTimer);const status=await bridge('query','login_status');loginStatus(status);if(status.status==='pending')loginTimer=setTimeout(pollLogin,2000);});
+$('clear').onclick=clearForm;
+$('editor').onsubmit=e=>{e.preventDefault();run(()=>action('save',{stream_id:$('stream').value,uid:$('uid').value,options:selectedOptions(),at_users:$('atusers').value}));};
+$('retryall').onclick=()=>run(()=>action('retry_all',{action:'retry_all'}));
+$('clearfailed').onclick=()=>run(()=>action('clear_failed',{action:'clear_failed'}));
 $('lookup').onclick=()=>run(async()=>{const r=await bridge('query','up',{uid:$('uid').value});$('upname').textContent=r.name+'（'+r.uid+'）';});
 $('savestyle').onclick=()=>run(()=>action('style',{style:$('style').value}));
 $('resetlogo').onclick=()=>run(()=>action('resetlogo'));

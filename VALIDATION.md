@@ -1,5 +1,14 @@
 # 移植版验证记录
 
+## 1.5.0：免打扰时段、WebUI 可视化过滤与运行状态诊断（2026-12-24）
+
+- `pytest tests -q`：Python 3.13 / SDK 2.23.0，**140 项全部通过**；注入真实 SDK 2.24.0 后同样 **140 项全部通过**。
+- 新增并通过单元测试覆盖：免打扰跨午夜/同日/边界/非法时间判定、`mute_at_all` 仅抑制 `@全体` 并保留个人提醒、`delay` 暂缓入队与到点自动补发、`deferred` 首次发送失败重试计数与 `retry_max_attempts=0` 告警、`page_state` 结构化过滤字段与脱敏 `diagnostics`（显式断言无凭据明文泄露）、`page_pending_bulk` 批量重试与仅清除失败记录、全部 6 个中文配置分组 33 个字段中文化校验。
+- `ruff check --select F .` 与 `git diff --check` 通过；`tools/check_host_contract.py` 在未修改 MaiBot `v1.5.0` 源码下完成 Host `1.4.4/1.4.7/1.4.10/1.4.11/1.5.0` × SDK `2.23.0/2.24.0` 共 10 组契约矩阵，**0 错误、0 警告**，21 个组件注册与 `PluginLoader` 隔离导入全部通过。
+- `tools/check_webui.py` 使用 MaiBot `v1.5.0` 真实 WebUI SDK / CSP / iframe sandbox 与 Edge headless 完成 1280px 与 390px 浏览器交互验证（各 22 次请求，最大桥接并发 1，无横向溢出、无脚本错误），覆盖运行诊断卡片、可视化过滤与 `@全体` 勾选回填、含空格正则转义保存、清空表单、`deferred` 暂缓展示及批量操作，并目视核对桌面与手机端截图。
+- `tools/package_plugin.py` 从干净提交构建并校验 `maibot-plugin-bilibili-1.5.0.zip` 的逐文件 SHA-256 与 CRC。
+- 静态/模拟验证未覆盖真实 MaiBot `1.5.0` 完整进程、SnowLuma `1.3.3` 适配器、真实 B站/QQ 账号端到端扫码、真实免打扰时钟等待、群推回执与真实浏览器图片渲染。
+
 ## 1.4.1：动态解析、风控与多群渲染复用（2026-12-24）
 
 - `pytest tests -q`：Python 3.13 / SDK 2.23.0，**133 项全部通过**；注入真实 SDK 2.24.0 后同样 **133 项全部通过**。
@@ -125,3 +134,4 @@ Windows / Python 3.13；maibot-plugin-sdk 2.23.0；bilibili-api-python 17.4.2；
 ```text
 python -m pytest tests -q
 ```
+

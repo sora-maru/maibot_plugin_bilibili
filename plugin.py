@@ -24,7 +24,7 @@ from .core.data_manager import DataManager
 from .core.models import RenderPayload, SubscriptionRecord
 from .core.utils import image_to_base64, parse_bilibili_uid
 from .log import logger
-from .services.engine import SubscriptionEngine
+from .services.engine import PENDING_STATUSES, SubscriptionEngine
 from .services.logo_service import LogoService
 from .services.parser import DynamicParser
 from .services.renderer import Renderer
@@ -455,20 +455,36 @@ class BilibiliPlugin(MaiBotPlugin):
         pending_values = list(self.engine.pending().values())
         pending_pairs = {(str(item.get("stream_id") or ""), int(item.get("uid", -1))) for item in pending_values}
         records = []
+        up_names = {}
         for stream_id, subs in self.store.get_all_subscriptions().items():
             for sub in subs:
+                if sub.up_name:
+                    up_names[sub.uid] = sub.up_name
                 options = sub.filter_types + [shlex.quote(r) for r in sub.filter_regex]
                 options += [name for name, enabled in (("at_all", sub.at_all), ("live_atall", sub.live_atall)) if enabled]
                 records.append({"stream_id": stream_id, "session_name": names.get(stream_id, "离线聊天"), "uid": str(sub.uid),
                                 "up_name": sub.up_name,
                                 "options": " ".join(options), "at_users": sub.at_sub_users,
+                                "filter_types": sub.filter_types, "filter_regex": sub.filter_regex,
+                                "at_all": sub.at_all, "live_atall": sub.live_atall,
                                 "pending": (stream_id, sub.uid) in pending_pairs})
+        saved = await asyncio.to_thread(self.store.get_credential)
+        account_uid = str((saved or {}).get("dedeuserid") or getattr(self.client.credential, "dedeuserid", "") or "")
+        diagnostics = {
+            "auth_source": "qrcode" if saved else ("config" if self.config.bili.sessdata.strip() else "none"),
+            "account_uid": account_uid if re.fullmatch(r"[0-9]+", account_uid) else "",
+            "risk_polls": int(self.engine._risk_polls),
+            "last_success_notify_ts": self.store.get_last_success_sub_notify_ts(),
+            "quiet_hours": self.engine.quiet_hours_status(),
+            "backoff_uids": self.engine.backoff_status(up_names),
+            "pending_counts": {status: sum(item["status"] == status for item in pending_values) for status in PENDING_STATUSES},
+        }
         public_pending = [
             {k: v for k, v in item.items() if k != "payload"}
-            for item in sorted(pending_values, key=lambda r: (r.get("status") != "retrying", -(r.get("last_attempt_at") or r.get("time") or 0)))
+            for item in sorted(pending_values, key=lambda r: (r.get("status") not in {"retrying", "deferred"}, -(r.get("last_attempt_at") or r.get("time") or 0)))
         ]
         return {"subscriptions": records, "streams": [{"stream_id": str(s.get("stream_id") or s.get("session_id")), "name": names[str(s.get("stream_id") or s.get("session_id"))]} for s in streams],
-                "pending": public_pending, "logged_in": self.client.credential is not None,
+                "pending": public_pending, "logged_in": self.client.credential is not None, "diagnostics": diagnostics,
                 "style": self.renderer.style, "running": self.ready, "logo_customized": Path(self.logo.custom_path).is_file()}
 
     @API("page_test", version="1")
@@ -593,6 +609,16 @@ class BilibiliPlugin(MaiBotPlugin):
             self.spawn(self.engine.process_due_retries(task_id=res["task_id"]))
             return {"message": "已提交立即重试，不阻塞其他推送"}
         return {"message": "已清除该条推送记录"}
+
+    @API("page_pending_bulk", version="1")
+    async def page_pending_bulk(self, action: str):
+        self.require_ready()
+        count = await self.engine.resolve_pending_bulk(action)
+        if action == "retry_all":
+            if count:
+                self.spawn(self.engine.process_due_retries())
+            return {"count": count, "message": f"已提交 {count} 条记录立即重试"}
+        return {"count": count, "message": f"已清除 {count} 条失败记录"}
 
     @API("page_style", version="1")
     async def page_style(self, style: str):
